@@ -17,7 +17,9 @@ defmodule Bandit.Pipeline do
   @spec run(
           Bandit.HTTPTransport.t(),
           plug_def(),
-          ThousandIsland.Telemetry.t() | Bandit.Telemetry.t(),
+          ThousandIsland.Telemetry.t()
+          | Bandit.Telemetry.t()
+          | %{telemetry_span_context: reference()},
           conn_data(),
           map()
         ) ::

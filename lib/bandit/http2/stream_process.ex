@@ -1,31 +1,29 @@
 defmodule Bandit.HTTP2.StreamProcess do
   @moduledoc false
   # This process runs the lifecycle of an HTTP/2 stream, which is modeled by a
-  # `Bandit.HTTP2.Stream` struct that this process maintains in its state
+  # `Bandit.HTTP2.Stream` struct that this process maintains in its state.
   #
-  # As part of this lifecycle, the execution of a Plug to handle this stream's request
-  # takes place here; the entirety of the Plug lifecycle takes place in a single
-  # `c:handle_continue/2` call.
-
-  use GenServer, restart: :temporary
+  # Spawns via `:proc_lib.spawn_link/3` rather than `GenServer.start_link/2` so that the
+  # connection process does not block on a synchronous init handshake for every stream, while
+  # remaining OTP-compliant (with `$ancestors` and `$initial_call` set).
 
   @spec start_link(
           Bandit.HTTP2.Stream.t(),
           Bandit.Pipeline.plug_def(),
-          Bandit.Telemetry.t(),
+          ThousandIsland.Telemetry.t()
+          | Bandit.Telemetry.t()
+          | %{telemetry_span_context: reference()},
           Bandit.Pipeline.conn_data(),
-          keyword()
-        ) :: GenServer.on_start()
+          map()
+        ) :: {:ok, pid()}
   def start_link(stream, plug, connection_span, conn_data, opts) do
-    GenServer.start_link(__MODULE__, {stream, plug, connection_span, conn_data, opts})
+    pid = :proc_lib.spawn_link(__MODULE__, :run, [stream, plug, connection_span, conn_data, opts])
+    {:ok, pid}
   end
 
-  @impl GenServer
-  def init(state), do: {:ok, state, {:continue, :start_stream}}
-
-  @impl GenServer
-  def handle_continue(:start_stream, {stream, plug, connection_span, conn_data, opts} = state) do
+  @doc false
+  def run(stream, plug, connection_span, conn_data, opts) do
     Bandit.Pipeline.run(stream, plug, connection_span, conn_data, opts)
-    {:stop, :normal, state}
+    :ok
   end
 end
