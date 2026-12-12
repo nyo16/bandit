@@ -168,7 +168,16 @@ defmodule Bandit.Telemetry do
   @spec start_span(span_name(), :telemetry.event_measurements(), :telemetry.event_metadata()) ::
           t()
   def start_span(span_name, measurements \\ %{}, metadata \\ %{}) do
-    measurements = Map.put_new_lazy(measurements, :monotonic_time, &monotonic_time/0)
+    {start_time, measurements} =
+      case measurements do
+        %{monotonic_time: t} ->
+          {t, measurements}
+
+        _ ->
+          t = :erlang.monotonic_time()
+          {t, Map.put(measurements, :monotonic_time, t)}
+      end
+
     telemetry_span_context = make_ref()
     metadata = Map.put(metadata, :telemetry_span_context, telemetry_span_context)
     event([span_name, :start], measurements, metadata)
@@ -176,7 +185,7 @@ defmodule Bandit.Telemetry do
     %__MODULE__{
       span_name: span_name,
       telemetry_span_context: telemetry_span_context,
-      start_time: measurements[:monotonic_time],
+      start_time: start_time,
       start_metadata: metadata
     }
   end
@@ -184,14 +193,48 @@ defmodule Bandit.Telemetry do
   @doc false
   @spec stop_span(t(), :telemetry.event_measurements(), :telemetry.event_metadata()) :: :ok
   def stop_span(span, measurements \\ %{}, metadata \\ %{}) do
-    measurements = Map.put_new_lazy(measurements, :monotonic_time, &monotonic_time/0)
+    {now, measurements} =
+      case measurements do
+        %{monotonic_time: t} ->
+          {t, Map.put(measurements, :duration, t - span.start_time)}
+
+        _ ->
+          t = :erlang.monotonic_time()
+
+          {t,
+           Map.merge(measurements, %{
+             monotonic_time: t,
+             duration: t - span.start_time
+           })}
+      end
+
+    _ = now
+
+    metadata =
+      if map_size(metadata) == 0 do
+        span.start_metadata
+      else
+        Map.merge(span.start_metadata, metadata)
+      end
+
+    event([span.span_name, :stop], measurements, metadata)
+  end
+
+  # Fast path for Bandit.Pipeline request spans: avoids allocating a throwaway `%{conn: conn}` map
+  # and calling `:maps.merge/2` on every HTTP request.
+  @doc false
+  @spec stop_request_span(t(), :telemetry.event_measurements(), Plug.Conn.t()) :: :ok
+  def stop_request_span(span, measurements, conn) do
+    t = :erlang.monotonic_time()
 
     measurements =
-      Map.put(measurements, :duration, measurements[:monotonic_time] - span.start_time)
+      Map.merge(measurements, %{
+        monotonic_time: t,
+        duration: t - span.start_time
+      })
 
-    metadata = Map.merge(span.start_metadata, metadata)
-
-    untimed_span_event(span, :stop, measurements, metadata)
+    metadata = Map.put(span.start_metadata, :conn, conn)
+    event([span.span_name, :stop], measurements, metadata)
   end
 
   @spec span_exception(t(), Exception.kind(), Exception.t() | term(), Exception.stacktrace()) ::
@@ -214,7 +257,12 @@ defmodule Bandit.Telemetry do
   @spec span_event(t(), span_name(), :telemetry.event_measurements(), :telemetry.event_metadata()) ::
           :ok
   def span_event(span, name, measurements \\ %{}, metadata \\ %{}) do
-    measurements = Map.put_new_lazy(measurements, :monotonic_time, &monotonic_time/0)
+    measurements =
+      case measurements do
+        %{monotonic_time: _} -> measurements
+        _ -> Map.put(measurements, :monotonic_time, :erlang.monotonic_time())
+      end
+
     untimed_span_event(span, name, measurements, metadata)
   end
 
