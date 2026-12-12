@@ -162,26 +162,45 @@ defmodule Bandit.Adapter do
 
     headers = if has_date?, do: headers, else: [Bandit.Clock.date_header() | headers]
 
-    headers =
+    {headers, resp_conn} =
       if adapter.expect_continue and status not in 100..199 and
            get_http_protocol(adapter) == :"HTTP/1.1" and is_nil(resp_conn) do
-        [{"connection", "close"} | headers]
+        {[{"connection", "close"} | headers], "close"}
       else
-        headers
+        {headers, resp_conn}
       end
 
     send_body? = send_resp_body?(adapter.method, status)
-    body_disposition = if send_body?, do: :raw, else: :no_body
-
-    socket =
-      Bandit.HTTPTransport.send_headers(adapter.transport, status, headers, body_disposition)
-      |> maybe_close_for_connect(adapter.method, status)
 
     {socket, data_size} =
-      if send_body? do
-        {Bandit.HTTPTransport.send_data(socket, encoded_body, true), encoded_length}
-      else
-        {socket, 0}
+      case adapter.transport do
+        %Bandit.HTTP1.Socket{write_state: :unsent} = h1_socket when send_body? ->
+          close_connect? = adapter.method == "CONNECT" and status in 200..299
+
+          socket =
+            Bandit.HTTPTransport.Bandit.HTTP1.Socket.send_resp_raw(
+              h1_socket,
+              status,
+              headers,
+              encoded_body,
+              close_connect?,
+              resp_conn
+            )
+
+          {socket, encoded_length}
+
+        transport ->
+          body_disposition = if send_body?, do: :raw, else: :no_body
+
+          socket =
+            Bandit.HTTPTransport.send_headers(transport, status, headers, body_disposition)
+            |> maybe_close_for_connect(adapter.method, status)
+
+          if send_body? do
+            {Bandit.HTTPTransport.send_data(socket, encoded_body, true), encoded_length}
+          else
+            {socket, 0}
+          end
       end
 
     end_time = :erlang.monotonic_time()
