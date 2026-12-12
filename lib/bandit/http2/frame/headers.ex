@@ -34,6 +34,18 @@ defmodule Bandit.HTTP2.Frame.Headers do
      "HEADERS frame with zero stream_id (RFC9113§6.2)"}
   end
 
+  # Fast path: no padding and no priority (the common case for HTTP/2 requests)
+  def deserialize(flags, stream_id, <<fragment::binary>>)
+      when clear?(flags, @priority_bit) and clear?(flags, @padding_bit) do
+    {:ok,
+     %__MODULE__{
+       stream_id: stream_id,
+       end_stream: set?(flags, @end_stream_bit),
+       end_headers: set?(flags, @end_headers_bit),
+       fragment: fragment
+     }}
+  end
+
   # Padding and priority
   def deserialize(
         flags,
@@ -89,17 +101,6 @@ defmodule Bandit.HTTP2.Frame.Headers do
        exclusive_dependency: exclusive_dependency == 0x01,
        stream_dependency: stream_dependency,
        weight: weight,
-       fragment: fragment
-     }}
-  end
-
-  def deserialize(flags, stream_id, <<fragment::binary>>)
-      when clear?(flags, @priority_bit) and clear?(flags, @padding_bit) do
-    {:ok,
-     %__MODULE__{
-       stream_id: stream_id,
-       end_stream: set?(flags, @end_stream_bit),
-       end_headers: set?(flags, @end_headers_bit),
        fragment: fragment
      }}
   end
