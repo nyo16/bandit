@@ -128,14 +128,14 @@ defmodule Bandit.WebSocket.PerMessageDeflate do
   def inflate(data, %__MODULE__{} = context) do
     safe_inflate(
       context.inflate_context,
-      :zlib.safeInflate(context.inflate_context, <<data::binary, 0x00, 0x00, 0xFF, 0xFF>>),
+      :zlib.safeInflate(context.inflate_context, [data, <<0x00, 0x00, 0xFF, 0xFF>>]),
       [],
       byte_size(data) * context.max_inflate_ratio
     )
     |> case do
-      {:ok, inflated_iodata, inflate_context} ->
+      {:ok, inflated_binary, _inflate_context} ->
         if context.client_no_context_takeover, do: :zlib.inflateReset(context.inflate_context)
-        {:ok, IO.iodata_to_binary(inflated_iodata), %{context | inflate_context: inflate_context}}
+        {:ok, inflated_binary, context}
 
       {:error, reason} ->
         {:error, reason}
@@ -151,7 +151,7 @@ defmodule Bandit.WebSocket.PerMessageDeflate do
     safe_inflate(
       inflate_context,
       :zlib.safeInflate(inflate_context, <<>>),
-      [buffer | deflated],
+      [deflated | buffer],
       bytes_remaining - IO.iodata_length(deflated)
     )
   end
@@ -161,15 +161,25 @@ defmodule Bandit.WebSocket.PerMessageDeflate do
     {:error, :too_much_inflation}
   end
 
+  defp safe_inflate(inflate_context, {:finished, [bin]}, [], _bytes_remaining)
+       when is_binary(bin) do
+    {:ok, bin, inflate_context}
+  end
+
+  defp safe_inflate(inflate_context, {:finished, deflated}, [], _bytes_remaining) do
+    {:ok, IO.iodata_to_binary(deflated), inflate_context}
+  end
+
   defp safe_inflate(inflate_context, {:finished, deflated}, buffer, _bytes_remaining) do
-    {:ok, [buffer | deflated], inflate_context}
+    {:ok, IO.iodata_to_binary(:lists.reverse([deflated | buffer])), inflate_context}
   end
 
   def deflate(data, %__MODULE__{} = context) do
     deflated_data =
-      context.deflate_context
-      |> :zlib.deflate(data, :sync)
-      |> IO.iodata_to_binary()
+      case :zlib.deflate(context.deflate_context, data, :sync) do
+        [bin] when is_binary(bin) -> bin
+        iodata -> IO.iodata_to_binary(iodata)
+      end
 
     deflated_size = byte_size(deflated_data) - 4
 
