@@ -42,14 +42,14 @@ defmodule Bandit.HTTP2.StreamCollection do
   def get_pid(collection, stream_id) when stream_id > collection.highest_stream_id, do: :new
 
   def get_pid(collection, stream_id) do
-    case Map.get(collection.id_to_pid, stream_id) do
-      pid when is_pid(pid) -> pid
-      nil -> :closed
+    case :maps.find(stream_id, collection.id_to_pid) do
+      {:ok, pid} -> pid
+      :error -> :closed
     end
   end
 
   @spec get_stream_id(t(), pid()) :: Bandit.HTTP2.Stream.stream_id() | nil
-  def get_stream_id(collection, pid), do: Map.get(collection.pid_to_id, pid)
+  def get_stream_id(collection, pid), do: :maps.get(pid, collection.pid_to_id, nil)
 
   # Whether the peer passed over this stream id when it opened a later one. Such a stream is
   # closed without ever having been open, so the peer can have nothing in flight for it
@@ -58,13 +58,20 @@ defmodule Bandit.HTTP2.StreamCollection do
 
   @spec insert(t(), Bandit.HTTP2.Stream.stream_id(), pid()) :: t()
   def insert(collection, stream_id, pid) do
+    skipped =
+      if stream_id - collection.highest_stream_id > 2 do
+        skip_to(collection, stream_id)
+      else
+        collection.skipped
+      end
+
     %__MODULE__{
       last_stream_id: stream_id,
       highest_stream_id: stream_id,
-      skipped: skip_to(collection, stream_id),
+      skipped: skipped,
       stream_count: collection.stream_count + 1,
-      id_to_pid: Map.put(collection.id_to_pid, stream_id, pid),
-      pid_to_id: Map.put(collection.pid_to_id, pid, stream_id)
+      id_to_pid: :maps.put(stream_id, pid, collection.id_to_pid),
+      pid_to_id: :maps.put(pid, stream_id, collection.pid_to_id)
     }
   end
 
@@ -92,14 +99,14 @@ defmodule Bandit.HTTP2.StreamCollection do
   # Dialyzer insists on the atom() here even though it doesn't make sense
   @spec delete(t(), pid()) :: t() | atom()
   def delete(collection, pid) do
-    case Map.pop(collection.pid_to_id, pid) do
-      {nil, _} ->
+    case :maps.take(pid, collection.pid_to_id) do
+      :error ->
         collection
 
       {stream_id, new_pid_to_id} ->
         %{
           collection
-          | id_to_pid: Map.delete(collection.id_to_pid, stream_id),
+          | id_to_pid: :maps.remove(stream_id, collection.id_to_pid),
             pid_to_id: new_pid_to_id
         }
     end
