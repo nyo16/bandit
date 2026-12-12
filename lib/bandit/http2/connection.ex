@@ -46,8 +46,9 @@ defmodule Bandit.HTTP2.Connection do
   defstruct local_settings: %Bandit.HTTP2.Settings{},
             remote_settings: %Bandit.HTTP2.Settings{},
             fragment_frame: nil,
-            send_hpack_state: HPAX.new(4_096),
-            recv_hpack_state: HPAX.new(4_096),
+            # Set in init/3, since :queue inside HPACKEncoder is opaque
+            send_hpack_state: nil,
+            recv_hpack_state: Bandit.HTTP2.HPACKDecoder.new(4_096),
             send_window_size: 65_535,
             recv_window_size: 65_535,
             stream_recv_windows: %{},
@@ -120,6 +121,7 @@ defmodule Bandit.HTTP2.Connection do
     connection = %__MODULE__{
       local_settings:
         struct!(Bandit.HTTP2.Settings, Keyword.get(http_2_opts, :default_local_settings, [])),
+      send_hpack_state: Bandit.HTTP2.HPACKEncoder.new(4_096),
       pending_sends: :queue.new(),
       conn_data: Bandit.SocketHelpers.conn_data(socket),
       # Copy only the span context reference into spawned stream processes instead of the full
@@ -187,7 +189,7 @@ defmodule Bandit.HTTP2.Connection do
     remote_settings = struct(connection.remote_settings, frame.settings)
 
     send_hpack_state =
-      HPAX.resize(
+      Bandit.HTTP2.HPACKEncoder.resize(
         connection.send_hpack_state,
         min(remote_settings.header_table_size, @max_send_header_table_size)
       )
@@ -255,12 +257,12 @@ defmodule Bandit.HTTP2.Connection do
   def handle_frame(%Bandit.HTTP2.Frame.Headers{end_headers: true} = frame, socket, connection) do
     check_oversize_fragment!(frame.fragment, connection)
 
-    case HPAX.decode(frame.fragment, connection.recv_hpack_state) do
-      {:ok, headers, recv_hpack_state} ->
+    case Bandit.HTTP2.HPACKDecoder.decode(frame.fragment, connection.recv_hpack_state) do
+      {:ok, headers, headers_size, recv_hpack_state} ->
         # We need to preserve HPACK's internal state even if we reject this stream's header list
         connection = %{connection | recv_hpack_state: recv_hpack_state}
 
-        deliver_headers(connection, frame, headers, header_list_size(headers), socket)
+        deliver_headers(connection, frame, headers, headers_size, socket)
 
       _ ->
         connection_error!("Header decode error", Bandit.HTTP2.Errors.compression_error())
@@ -790,12 +792,6 @@ defmodule Bandit.HTTP2.Connection do
 
   # Shared logic to send any pending frames upon adjustment of our send window. Sends go in the
   # order they were queued, and we stop once the window is used up, so that a small window
-  defp header_list_size(headers) do
-    Enum.reduce(headers, 0, fn {name, value}, acc ->
-      acc + byte_size(name) + byte_size(value) + 32
-    end)
-  end
-
   defp do_pending_sends(socket, connection) do
     if connection.send_window_size > 0 do
       case :queue.out(connection.pending_sends) do
@@ -976,7 +972,7 @@ defmodule Bandit.HTTP2.Connection do
 
   defp encode_headers(stream_id, headers, end_stream, connection) do
     {block, send_hpack_state} =
-      HPAX.encode(tag_headers(headers), connection.send_hpack_state)
+      Bandit.HTTP2.HPACKEncoder.encode(tag_headers(headers), connection.send_hpack_state)
 
     iodata =
       Bandit.HTTP2.Frame.serialize_headers(
