@@ -680,7 +680,7 @@ defmodule Bandit.HTTP1.Socket do
     defp resolve_content_length!(:none), do: nil
 
     defp resolve_content_length!({:one, value}) do
-      case Bandit.Headers.get_content_length([{"content-length", value}]) do
+      case Bandit.Headers.parse_content_length(value) do
         {:ok, content_length} -> content_length
         {:error, reason} -> request_error!("Content length unknown error: #{inspect(reason)}")
       end
@@ -1131,6 +1131,26 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
+    # Fused fast path for `Bandit.Adapter.send_resp/4` on HTTP/1 `:raw` responses.
+    # Avoids two `Bandit.HTTPTransport` protocol dispatches and two intermediate
+    # `%Bandit.HTTP1.Socket{}` struct updates (`send_buffer` set + clear).
+    @doc false
+    def send_resp_raw(
+          %@for{write_state: :unsent} = socket,
+          status,
+          headers,
+          body,
+          close_connect?,
+          resp_conn
+        ) do
+      resp_line = resp_line(socket.version, status)
+      {headers, keepalive} = handle_keepalive_scanned(status, headers, socket, resp_conn)
+      headers = remove_http_1_0_transfer_encoding(headers, socket)
+      send!(socket.socket, [resp_line, encode_headers(headers), body])
+      keepalive = if close_connect?, do: false, else: keepalive
+      %{socket | keepalive: keepalive, write_state: :sent}
+    end
+
     def send_headers(%@for{write_state: :unsent} = socket, status, headers, body_disposition) do
       resp_line = resp_line(socket.version, status)
 
@@ -1295,12 +1315,88 @@ defmodule Bandit.HTTP1.Socket do
       %{socket | write_state: write_state}
     end
 
-    def sendfile(%@for{write_state: :writing} = socket, path, offset, length) do
-      send!(socket.socket, socket.send_buffer)
+    # Coalesce headers + body into a single write for small clear-TCP files (<= 32KB) and all
+    # TLS files (where kernel sendfile(2) is unavailable and SSL already reads in Erlang).
+    @small_sendfile_threshold 32_768
+    @ssl_sendfile_chunk_size 1_048_576
 
-      case ThousandIsland.Socket.sendfile(socket.socket, path, offset, length) do
-        {:ok, _bytes_written} -> %{socket | write_state: :sent}
-        {:error, reason} -> socket_error!(reason)
+    def sendfile(%@for{write_state: :writing} = socket, _path, _offset, 0) do
+      send!(socket.socket, socket.send_buffer)
+      %{socket | write_state: :sent, send_buffer: []}
+    end
+
+    def sendfile(%@for{write_state: :writing} = socket, path, offset, length) do
+      cond do
+        ThousandIsland.Socket.secure?(socket.socket) ->
+          sendfile_coalesced!(socket, path, offset, length, @ssl_sendfile_chunk_size)
+
+        length <= @small_sendfile_threshold ->
+          sendfile_coalesced!(socket, path, offset, length, length)
+
+        true ->
+          send!(socket.socket, socket.send_buffer)
+
+          case ThousandIsland.Socket.sendfile(socket.socket, path, offset, length) do
+            {:ok, _bytes_written} -> %{socket | write_state: :sent, send_buffer: []}
+            {:error, reason} -> socket_error!(reason)
+          end
+      end
+    end
+
+    defp sendfile_coalesced!(socket, path, offset, length, chunk_size) do
+      case :file.open(path, [:read, :raw, :binary]) do
+        {:ok, fd} ->
+          try do
+            read_size = min(length, chunk_size)
+
+            case :file.pread(fd, offset, read_size) do
+              {:ok, data} ->
+                send!(socket.socket, [socket.send_buffer | data])
+                now_sent = byte_size(data)
+
+                if now_sent < length do
+                  sendfile_rest!(
+                    socket.socket,
+                    fd,
+                    offset + now_sent,
+                    length - now_sent,
+                    chunk_size
+                  )
+                end
+
+                %{socket | write_state: :sent, send_buffer: []}
+
+              :eof ->
+                send!(socket.socket, socket.send_buffer)
+                %{socket | write_state: :sent, send_buffer: []}
+
+              {:error, reason} ->
+                socket_error!(reason)
+            end
+          after
+            :file.close(fd)
+          end
+
+        {:error, reason} ->
+          socket_error!(reason)
+      end
+    end
+
+    defp sendfile_rest!(_ti_socket, _fd, _offset, remaining, _chunk_size) when remaining <= 0,
+      do: :ok
+
+    defp sendfile_rest!(ti_socket, fd, offset, remaining, chunk_size) do
+      case :file.pread(fd, offset, min(remaining, chunk_size)) do
+        {:ok, data} ->
+          send!(ti_socket, data)
+          now_sent = byte_size(data)
+          sendfile_rest!(ti_socket, fd, offset + now_sent, remaining - now_sent, chunk_size)
+
+        :eof ->
+          :ok
+
+        {:error, reason} ->
+          socket_error!(reason)
       end
     end
 
