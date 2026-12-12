@@ -72,6 +72,39 @@ defmodule Bandit.WebSocket.Frame do
     end
   end
 
+  @doc false
+  @spec deserialize_parts(binary(), binary(), module()) :: {:ok, frame()} | {:error, term()}
+  def deserialize_parts(
+        <<fin::1, compressed::1, rsv::2, opcode::4, 1::1, 127::7, length::64, mask::32>>,
+        payload,
+        primitive_ops_module
+      )
+      when byte_size(payload) == length do
+    to_frame(fin, compressed, rsv, opcode, mask, payload, primitive_ops_module)
+  end
+
+  def deserialize_parts(
+        <<fin::1, compressed::1, rsv::2, opcode::4, 1::1, 126::7, length::16, mask::32>>,
+        payload,
+        primitive_ops_module
+      )
+      when byte_size(payload) == length do
+    to_frame(fin, compressed, rsv, opcode, mask, payload, primitive_ops_module)
+  end
+
+  def deserialize_parts(
+        <<fin::1, compressed::1, rsv::2, opcode::4, 1::1, length::7, mask::32>>,
+        payload,
+        primitive_ops_module
+      )
+      when byte_size(payload) == length do
+    to_frame(fin, compressed, rsv, opcode, mask, payload, primitive_ops_module)
+  end
+
+  def deserialize_parts(_header, _payload, _primitive_ops_module) do
+    {:error, :deserialization_failed}
+  end
+
   @impl Bandit.Extractor
   @spec deserialize(binary(), module()) :: {:ok, frame()} | {:error, term()}
   def deserialize(
@@ -188,15 +221,39 @@ defmodule Bandit.WebSocket.Frame do
   end
 
   @spec serialize(frame()) :: iolist()
+  def serialize(%Frame.Text{fin: fin, compressed: compressed, data: data}) do
+    [encode_frame(0x1, fin, compressed, data)]
+  end
+
+  def serialize(%Frame.Binary{fin: fin, compressed: compressed, data: data}) do
+    [encode_frame(0x2, fin, compressed, data)]
+  end
+
+  def serialize(%Frame.Continuation{fin: fin, data: data}) do
+    [encode_frame(0x0, fin, false, data)]
+  end
+
+  def serialize(%Frame.Ping{data: data}) do
+    [encode_frame(0x9, true, false, data)]
+  end
+
+  def serialize(%Frame.Pong{data: data}) do
+    [encode_frame(0xA, true, false, data)]
+  end
+
   def serialize(frame) do
     frame
     |> Serializable.serialize()
     |> Enum.map(fn {opcode, fin, compressed, payload} ->
-      fin = if fin, do: 0x1, else: 0x0
-      compressed = if compressed, do: 0x1, else: 0x0
-      mask_and_length = payload |> IO.iodata_length() |> mask_and_length()
-      [<<fin::1, compressed::1, 0x0::2, opcode::4>>, mask_and_length, payload]
+      encode_frame(opcode, fin, compressed, payload)
     end)
+  end
+
+  defp encode_frame(opcode, fin, compressed, payload) do
+    fin_bit = if fin, do: 0x1, else: 0x0
+    comp_bit = if compressed, do: 0x1, else: 0x0
+    length = if is_binary(payload), do: byte_size(payload), else: IO.iodata_length(payload)
+    [<<fin_bit::1, comp_bit::1, 0x0::2, opcode::4>>, mask_and_length(length), payload]
   end
 
   defp mask_and_length(length) when length <= 125, do: <<0::1, length::7>>
