@@ -51,9 +51,9 @@ defmodule Bandit.Headers do
 
   @spec get_header(Plug.Conn.headers(), header :: binary()) :: binary() | nil
   def get_header(headers, header) do
-    case List.keyfind(headers, header, 0) do
+    case :lists.keyfind(header, 1, headers) do
       {_, value} -> value
-      nil -> nil
+      false -> nil
     end
   end
 
@@ -69,12 +69,46 @@ defmodule Bandit.Headers do
   """
   @spec token_list_member?(header_value :: binary() | nil, token :: binary()) :: boolean()
   def token_list_member?(nil, _token), do: false
+  def token_list_member?(_header_value, ""), do: false
+  def token_list_member?(token, token), do: true
 
   def token_list_member?(header_value, token) do
-    header_value
-    |> Plug.Conn.Utils.list()
-    |> Enum.any?(&(String.downcase(&1, :ascii) == token))
+    match_token_list(header_value, token)
   end
+
+  defp match_token_list(<<char, rest::binary>>, token) when char in [?\s, ?\t, ?,],
+    do: match_token_list(rest, token)
+
+  defp match_token_list(<<>>, _token), do: false
+
+  defp match_token_list(rest, token) do
+    case match_token_prefix(rest, token) do
+      {:ok, after_token} ->
+        case skip_ows(after_token) do
+          <<>> -> true
+          <<?,, _::binary>> -> true
+          other -> skip_to_comma(other, token)
+        end
+
+      :nomatch ->
+        skip_to_comma(rest, token)
+    end
+  end
+
+  defp match_token_prefix(rest, <<>>), do: {:ok, rest}
+
+  defp match_token_prefix(<<c1, r1::binary>>, <<c2, r2::binary>>)
+       when c1 == c2 or (c1 >= ?A and c1 <= ?Z and c1 + 32 == c2),
+       do: match_token_prefix(r1, r2)
+
+  defp match_token_prefix(_rest, _token), do: :nomatch
+
+  defp skip_ows(<<char, rest::binary>>) when char in [?\s, ?\t], do: skip_ows(rest)
+  defp skip_ows(rest), do: rest
+
+  defp skip_to_comma(<<?,, rest::binary>>, token), do: match_token_list(rest, token)
+  defp skip_to_comma(<<_, rest::binary>>, token), do: skip_to_comma(rest, token)
+  defp skip_to_comma(<<>>, _token), do: false
 
   @doc """
   Returns whether any header named `header` (matched case-insensitively, and scanning every
@@ -83,11 +117,31 @@ defmodule Bandit.Headers do
   """
   @spec header_contains_token?(Plug.Conn.headers(), header :: binary(), token :: binary()) ::
           boolean()
-  def header_contains_token?(headers, header, token) do
-    Enum.any?(headers, fn {name, value} ->
-      String.downcase(name, :ascii) == header and token_list_member?(value, token)
-    end)
+  def header_contains_token?([], _header, _token), do: false
+
+  def header_contains_token?([{name, value} | rest], header, token) do
+    if ascii_iequal_lower?(name, header) and token_list_member?(value, token) do
+      true
+    else
+      header_contains_token?(rest, header, token)
+    end
   end
+
+  @doc false
+  @spec ascii_iequal_lower?(binary(), binary()) :: boolean()
+  def ascii_iequal_lower?(a, b) when a == b, do: true
+
+  def ascii_iequal_lower?(a, b) when byte_size(a) == byte_size(b),
+    do: do_ascii_iequal_lower?(a, b)
+
+  def ascii_iequal_lower?(_a, _b), do: false
+
+  defp do_ascii_iequal_lower?(<<c1, r1::binary>>, <<c2, r2::binary>>)
+       when c1 == c2 or (c1 >= ?A and c1 <= ?Z and c1 + 32 == c2),
+       do: do_ascii_iequal_lower?(r1, r2)
+
+  defp do_ascii_iequal_lower?(<<>>, <<>>), do: true
+  defp do_ascii_iequal_lower?(_, _), do: false
 
   # Host is special-cased (rather than using get_header/2) because, per RFC9112§3.2 /
   # RFC9110§7.2, a request MUST be rejected if it contains more than one host header,
@@ -95,10 +149,9 @@ defmodule Bandit.Headers do
   # if they agree).
   @spec get_host_header(Plug.Conn.headers()) :: {:ok, binary() | nil} | {:error, String.t()}
   def get_host_header(headers) do
-    case Enum.filter(headers, &(elem(&1, 0) == "host")) do
-      [] -> {:ok, nil}
-      [{"host", value}] -> {:ok, value}
-      _ -> {:error, "multiple host headers (RFC9112§3.2, RFC9110§7.2)"}
+    case find_unique_header(headers, "host", nil) do
+      :duplicate -> {:error, "multiple host headers (RFC9112§3.2, RFC9110§7.2)"}
+      value -> {:ok, value}
     end
   end
 
@@ -114,12 +167,19 @@ defmodule Bandit.Headers do
   @spec get_transfer_encoding(Plug.Conn.headers()) ::
           {:ok, binary() | nil} | {:error, String.t()}
   def get_transfer_encoding(headers) do
-    case Enum.filter(headers, &(elem(&1, 0) == "transfer-encoding")) do
-      [] -> {:ok, nil}
-      [{"transfer-encoding", value}] -> {:ok, value}
-      _ -> {:error, "multiple transfer-encoding headers (RFC9112§6.1, RFC9112§6.3)"}
+    case find_unique_header(headers, "transfer-encoding", nil) do
+      :duplicate -> {:error, "multiple transfer-encoding headers (RFC9112§6.1, RFC9112§6.3)"}
+      value -> {:ok, value}
     end
   end
+
+  defp find_unique_header([], _target, found), do: found
+
+  defp find_unique_header([{target, value} | rest], target, nil),
+    do: find_unique_header(rest, target, value)
+
+  defp find_unique_header([{target, _value} | _rest], target, _found), do: :duplicate
+  defp find_unique_header([_ | rest], target, found), do: find_unique_header(rest, target, found)
 
   # RFC9110§7.2 defines Host as uri-host [ ":" port ], importing uri-host from
   # RFC3986§3.2.2. Bracketed hosts therefore have to be IPv6 or IPvFuture literals, while
@@ -141,19 +201,45 @@ defmodule Bandit.Headers do
   end
 
   def parse_hostlike_header!(host_header) do
-    case :binary.split(host_header, ":", [:global]) do
-      [host, port] ->
-        validate_reg_name!(host)
-        {host, parse_port!(port)}
+    scan_reg_name_and_port!(host_header, host_header, 0)
+  end
 
-      [host] ->
-        validate_reg_name!(host)
+  defp scan_reg_name_and_port!(<<>>, host_header, _offset), do: {host_header, nil}
+
+  defp scan_reg_name_and_port!(<<?:, port::binary>>, host_header, offset) do
+    host = binary_part(host_header, 0, offset)
+
+    case port do
+      "" ->
         {host, nil}
 
       _ ->
-        raise Bandit.HTTPError, "Header contains invalid host"
+        case parse_integer(port, @max_port_digits) do
+          {port_num, ""} when is_port_number(port_num) ->
+            {host, port_num}
+
+          _ ->
+            if :binary.match(port, ":") != :nomatch do
+              raise Bandit.HTTPError, "Header contains invalid host"
+            else
+              raise Bandit.HTTPError, "Header contains invalid port"
+            end
+        end
     end
   end
+
+  defp scan_reg_name_and_port!(<<"%", first, second, rest::binary>>, host_header, offset)
+       when (first in ?0..?9 or first in ?a..?f or first in ?A..?F) and
+              (second in ?0..?9 or second in ?a..?f or second in ?A..?F),
+       do: scan_reg_name_and_port!(rest, host_header, offset + 3)
+
+  defp scan_reg_name_and_port!(<<char, rest::binary>>, host_header, offset)
+       when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or
+              char in ~c"-._~!$&'()*+,;=",
+       do: scan_reg_name_and_port!(rest, host_header, offset + 1)
+
+  defp scan_reg_name_and_port!(_rest, _host_header, _offset),
+    do: raise(Bandit.HTTPError, "Header contains invalid host")
 
   defp parse_port_suffix!(""), do: nil
   defp parse_port_suffix!(":" <> port), do: parse_port!(port)
@@ -169,28 +255,6 @@ defmodule Bandit.Headers do
       _ -> raise Bandit.HTTPError, "Header contains invalid port"
     end
   end
-
-  defp validate_reg_name!(host) do
-    if valid_reg_name?(host),
-      do: :ok,
-      else: raise(Bandit.HTTPError, "Header contains invalid host")
-  end
-
-  defp valid_reg_name?(<<>>), do: true
-
-  defp valid_reg_name?(<<"%", first, second, rest::binary>>)
-       when first in ?0..?9 or first in ?a..?f or first in ?A..?F do
-    if second in ?0..?9 or second in ?a..?f or second in ?A..?F,
-      do: valid_reg_name?(rest),
-      else: false
-  end
-
-  defp valid_reg_name?(<<char, rest::binary>>)
-       when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or
-              char in ~c"-._~!$&'()*+,;=",
-       do: valid_reg_name?(rest)
-
-  defp valid_reg_name?(_host), do: false
 
   defp valid_ip_literal?(literal) do
     case :inet.parse_ipv6_address(:binary.bin_to_list(literal)) do
@@ -232,21 +296,22 @@ defmodule Bandit.Headers do
           {:ok, nil | non_neg_integer()} | {:error, String.t()}
   def get_content_length(headers) do
     # We need to special case this because we don't accept multiple content-length headers
-    case Enum.filter(headers, &(elem(&1, 0) == "content-length")) do
-      [] -> {:ok, nil}
-      [{"content-length", value}] -> parse_content_length(value)
-      _ -> {:error, "invalid content-length header (RFC9112§6.3)"}
+    case find_unique_header(headers, "content-length", nil) do
+      nil -> {:ok, nil}
+      :duplicate -> {:error, "invalid content-length header (RFC9112§6.3)"}
+      value -> parse_content_length(value)
     end
   end
 
+  @doc false
   @spec parse_content_length(binary()) :: {:ok, non_neg_integer()} | {:error, String.t()}
-  defp parse_content_length(value) do
+  def parse_content_length(value) do
     case parse_integer(value, @max_content_length_digits) do
       {length, ""} ->
         {:ok, length}
 
       {length, _rest} ->
-        if value |> Plug.Conn.Utils.list() |> Enum.all?(&(&1 == to_string(length))),
+        if value |> Plug.Conn.Utils.list() |> Enum.all?(&(&1 == Integer.to_string(length))),
           do: {:ok, length},
           else: {:error, "invalid content-length header (RFC9112§6.3.5)"}
 
@@ -310,11 +375,19 @@ defmodule Bandit.Headers do
   end
 
   def add_content_length(headers, length, _status, _method) do
-    [{"content-length", to_string(length)} | drop_content_length(headers)]
+    [{"content-length", Integer.to_string(length)} | drop_content_length(headers)]
   end
 
   @spec drop_content_length(Plug.Conn.headers()) :: Plug.Conn.headers()
   defp drop_content_length(headers) do
-    Enum.reject(headers, &(elem(&1, 0) == "content-length"))
+    if :lists.keymember("content-length", 1, headers) do
+      do_drop_content_length(headers)
+    else
+      headers
+    end
   end
+
+  defp do_drop_content_length([]), do: []
+  defp do_drop_content_length([{"content-length", _} | rest]), do: do_drop_content_length(rest)
+  defp do_drop_content_length([header | rest]), do: [header | do_drop_content_length(rest)]
 end
