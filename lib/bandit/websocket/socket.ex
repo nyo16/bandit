@@ -33,26 +33,96 @@ defimpl Bandit.WebSocket.Socket, for: ThousandIsland.Socket do
 
   alias Bandit.WebSocket.Frame
 
+  @doc false
+  def encode_frame_parts({:text, data}, compressed) do
+    len = iodata_len(data)
+
+    {encode_fin_frame(0x1, compressed, len, data), :send_text_frame_count, :send_text_frame_bytes,
+     len}
+  end
+
+  def encode_frame_parts({:binary, data}, compressed) do
+    len = iodata_len(data)
+
+    {encode_fin_frame(0x2, compressed, len, data), :send_binary_frame_count,
+     :send_binary_frame_bytes, len}
+  end
+
+  def encode_frame_parts({:ping, data}, false) do
+    len = iodata_len(data)
+    {encode_fin_frame(0x9, false, len, data), :send_ping_frame_count, :send_ping_frame_bytes, len}
+  end
+
+  def encode_frame_parts({:pong, data}, false) do
+    len = iodata_len(data)
+    {encode_fin_frame(0xA, false, len, data), :send_pong_frame_count, :send_pong_frame_bytes, len}
+  end
+
+  @doc false
+  def send_frame_bytes(socket, {:text, data}, compressed) do
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x1, compressed, len, data))
+    {:send_text_frame_count, :send_text_frame_bytes, len}
+  end
+
+  def send_frame_bytes(socket, {:binary, data}, compressed) do
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x2, compressed, len, data))
+    {:send_binary_frame_count, :send_binary_frame_bytes, len}
+  end
+
+  def send_frame_bytes(socket, {:ping, data}, false) do
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x9, false, len, data))
+    {:send_ping_frame_count, :send_ping_frame_bytes, len}
+  end
+
+  def send_frame_bytes(socket, {:pong, data}, false) do
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0xA, false, len, data))
+    {:send_pong_frame_count, :send_pong_frame_bytes, len}
+  end
+
   @spec send_frame(@for.t(), {frame_type :: @protocol.frame_type(), data :: iodata()}, boolean()) ::
           @protocol.send_frame_stats()
   def send_frame(socket, {:text, data}, compressed) do
-    do_send_frame(socket, %Frame.Text{fin: true, data: data, compressed: compressed})
-    [send_text_frame_count: 1, send_text_frame_bytes: IO.iodata_length(data)]
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x1, compressed, len, data))
+    [send_text_frame_count: 1, send_text_frame_bytes: len]
   end
 
   def send_frame(socket, {:binary, data}, compressed) do
-    do_send_frame(socket, %Frame.Binary{fin: true, data: data, compressed: compressed})
-    [send_binary_frame_count: 1, send_binary_frame_bytes: IO.iodata_length(data)]
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x2, compressed, len, data))
+    [send_binary_frame_count: 1, send_binary_frame_bytes: len]
   end
 
   def send_frame(socket, {:ping, data}, false) do
-    do_send_frame(socket, %Frame.Ping{data: data})
-    [send_ping_frame_count: 1, send_ping_frame_bytes: IO.iodata_length(data)]
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0x9, false, len, data))
+    [send_ping_frame_count: 1, send_ping_frame_bytes: len]
   end
 
   def send_frame(socket, {:pong, data}, false) do
-    do_send_frame(socket, %Frame.Pong{data: data})
-    [send_pong_frame_count: 1, send_pong_frame_bytes: IO.iodata_length(data)]
+    len = iodata_len(data)
+    @for.send(socket, encode_fin_frame(0xA, false, len, data))
+    [send_pong_frame_count: 1, send_pong_frame_bytes: len]
+  end
+
+  defp iodata_len(data) when is_binary(data), do: byte_size(data)
+  defp iodata_len(data), do: IO.iodata_length(data)
+
+  defp encode_fin_frame(opcode, compressed, len, data) do
+    comp_bit = if compressed, do: 0x1, else: 0x0
+
+    header =
+      cond do
+        len <= 125 -> <<0x1::1, comp_bit::1, 0x0::2, opcode::4, 0::1, len::7>>
+        len <= 65_535 -> <<0x1::1, comp_bit::1, 0x0::2, opcode::4, 0::1, 126::7, len::16>>
+        true -> <<0x1::1, comp_bit::1, 0x0::2, opcode::4, 0::1, 127::7, len::64>>
+      end
+
+    [header | data]
   end
 
   @spec close(@for.t(), non_neg_integer() | {non_neg_integer(), binary()}) ::
