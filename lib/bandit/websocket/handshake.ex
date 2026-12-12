@@ -9,15 +9,16 @@ defmodule Bandit.WebSocket.Handshake do
   @spec handshake(Plug.Conn.t(), keyword(), keyword()) ::
           {:ok, Plug.Conn.t(), Keyword.t()} | {:error, String.t()}
   def handshake(%Plug.Conn{} = conn, opts, websocket_opts) do
-    with :ok <- Bandit.WebSocket.UpgradeValidation.validate_upgrade(conn) do
-      do_handshake(conn, opts, websocket_opts)
+    with {:ok, client_key, raw_extensions} <-
+           Bandit.WebSocket.UpgradeValidation.validate_and_extract_upgrade(conn) do
+      do_handshake(conn, client_key, raw_extensions, opts, websocket_opts)
     end
   end
 
-  @spec do_handshake(Plug.Conn.t(), keyword(), keyword()) ::
+  @spec do_handshake(Plug.Conn.t(), binary(), [binary()], keyword(), keyword()) ::
           {:ok, Plug.Conn.t(), keyword()} | {:error, String.t()}
-  defp do_handshake(conn, opts, websocket_opts) do
-    with {:ok, requested_extensions} <- requested_extensions(conn) do
+  defp do_handshake(conn, client_key, raw_extensions, opts, websocket_opts) do
+    with {:ok, requested_extensions} <- parse_requested_extensions(raw_extensions) do
       {negotiated_params, returned_data} =
         if Keyword.get(opts, :compress) && Keyword.get(websocket_opts, :compress, true) do
           Bandit.WebSocket.PerMessageDeflate.negotiate(requested_extensions, websocket_opts)
@@ -25,7 +26,7 @@ defmodule Bandit.WebSocket.Handshake do
           {nil, []}
         end
 
-      conn = send_handshake(conn, returned_data)
+      conn = send_handshake(conn, client_key, returned_data)
       {:ok, conn, Keyword.put(opts, :compress, negotiated_params)}
     end
   end
@@ -34,10 +35,11 @@ defmodule Bandit.WebSocket.Handshake do
   # name followed by semicolon separated parameters which are either a bare name or name=value.
   # A header that does not fit that grammar (an empty extension name, or a parameter with an
   # empty name or value) is an error, which the caller answers with a 400 rather than a crash
-  @spec requested_extensions(Plug.Conn.t()) :: {:ok, extensions()} | {:error, String.t()}
-  defp requested_extensions(%Plug.Conn{} = conn) do
-    conn
-    |> get_req_header("sec-websocket-extensions")
+  @spec parse_requested_extensions([binary()]) :: {:ok, extensions()} | {:error, String.t()}
+  defp parse_requested_extensions([]), do: {:ok, []}
+
+  defp parse_requested_extensions(raw_extensions) do
+    raw_extensions
     |> Enum.flat_map(&Plug.Conn.Utils.list/1)
     |> Enum.reduce_while({:ok, []}, fn extension, {:ok, extensions} ->
       case parse_extension(extension) do
@@ -79,28 +81,37 @@ defmodule Bandit.WebSocket.Handshake do
     end
   end
 
-  @spec send_handshake(Plug.Conn.t(), extensions()) :: Plug.Conn.t()
-  defp send_handshake(%Plug.Conn{} = conn, extensions) do
+  @spec send_handshake(Plug.Conn.t(), binary(), extensions()) :: Plug.Conn.t()
+  defp send_handshake(%Plug.Conn{} = conn, client_key, extensions) do
     # Taken from RFC6455§4.2.2/5. Note that we can take for granted the existence of the
-    # sec-websocket-key header in the request, since we check for it in the handshake? call above
-    [client_key] = get_req_header(conn, "sec-websocket-key")
-    concatenated_key = client_key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    hashed_key = :crypto.hash(:sha, concatenated_key)
+    # sec-websocket-key header in the request, since we validated and extracted it above
+    hashed_key = :crypto.hash(:sha, [client_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"])
     server_key = Base.encode64(hashed_key)
 
     headers =
-      [
-        {:upgrade, "websocket"},
-        {:connection, "Upgrade"},
-        {:"sec-websocket-accept", server_key}
-      ] ++
-        websocket_extension_header(extensions) ++
-        conn.resp_headers
+      case websocket_extension_header(extensions) do
+        [] ->
+          [
+            {"upgrade", "websocket"},
+            {"connection", "Upgrade"},
+            {"sec-websocket-accept", server_key}
+            | conn.resp_headers
+          ]
+
+        [ext_hdr] ->
+          [
+            {"upgrade", "websocket"},
+            {"connection", "Upgrade"},
+            {"sec-websocket-accept", server_key},
+            ext_hdr
+            | conn.resp_headers
+          ]
+      end
 
     inform(conn, 101, headers)
   end
 
-  @spec websocket_extension_header(extensions()) :: keyword()
+  @spec websocket_extension_header(extensions()) :: [{binary(), binary()}]
   defp websocket_extension_header([]), do: []
 
   defp websocket_extension_header(extensions) do
@@ -119,6 +130,6 @@ defmodule Bandit.WebSocket.Handshake do
         |> Enum.join(";")
       end)
 
-    [{:"sec-websocket-extensions", extensions}]
+    [{"sec-websocket-extensions", extensions}]
   end
 end
