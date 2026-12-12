@@ -65,6 +65,13 @@ defmodule Bandit.Compression do
   @spec negotiate_content_encodings(nil | binary(), keyword()) :: [String.t()]
   def negotiate_content_encodings(nil, _), do: []
 
+  def negotiate_content_encodings(accept_encoding, []) do
+    case common_negotiation(accept_encoding, @accepted_encodings) do
+      nil -> parse_and_negotiate(accept_encoding, @accepted_encodings)
+      encodings -> encodings
+    end
+  end
+
   def negotiate_content_encodings(accept_encoding, http_opts) do
     if Keyword.get(http_opts, :compress, true) do
       response_encodings = Keyword.get(http_opts, :response_encodings, @accepted_encodings)
@@ -144,20 +151,106 @@ defmodule Bandit.Compression do
 
   defp parse_qvalue(_value), do: 1.0
 
+  # One-shot compression path for non-streamed responses (`Bandit.Adapter.send_resp/4`).
+  # Avoids allocating a `%Bandit.Compression{}` struct, re-measuring `body_length`, and
+  # for zstd uses `:zstd.compress/2` which sets `pledged_src_size` so libzstd sizes its
+  # window to the body rather than allocating a multi-megabyte streaming context.
+  @spec compress(
+          Bandit.Adapter.t(),
+          Plug.Conn.int_status(),
+          Plug.Conn.headers(),
+          iodata(),
+          non_neg_integer()
+        ) ::
+          {Plug.Conn.headers(), iodata(), non_neg_integer(),
+           {String.t(), non_neg_integer()} | nil}
+  def compress(adapter, status, headers, body, body_length) do
+    headers = maybe_add_vary_header(adapter, status, headers)
+
+    if status not in [204, 206, 304] && adapter.content_encodings != [] &&
+         body_worth_compressing?(body_length, adapter.opts.http) &&
+         is_nil(Bandit.Headers.get_header(headers, "content-encoding")) &&
+         !response_has_strong_etag(headers) && !response_indicates_no_transform(headers) &&
+         compressible_content_type?(headers, adapter.opts.http) do
+      do_compress_one_shot(
+        adapter.content_encodings,
+        adapter.opts.http,
+        headers,
+        body,
+        body_length
+      )
+    else
+      {headers, body, body_length, nil}
+    end
+  end
+
+  defp do_compress_one_shot([], _http_opts, headers, body, body_length),
+    do: {headers, body, body_length, nil}
+
+  if Code.ensure_loaded?(:zstd) do
+    defp do_compress_one_shot(["zstd" | _rest], http_opts, headers, body, body_length) do
+      compressed =
+        case opt(http_opts, :zstd_options, %{}) do
+          opts when map_size(opts) == 0 -> :zstd.compress(body)
+          opts -> :zstd.compress(body, opts)
+        end
+
+      compressed_length =
+        if is_binary(compressed), do: byte_size(compressed), else: IO.iodata_length(compressed)
+
+      {[{"content-encoding", "zstd"} | headers], compressed, compressed_length,
+       {"zstd", body_length}}
+    end
+  end
+
+  defp do_compress_one_shot([encoding | _rest], http_opts, headers, body, body_length)
+       when encoding in ~w(gzip x-gzip) do
+    opts = http_opts |> opt(:deflate_options, []) |> Keyword.put(:window_bits, 16 + 15)
+    ctx = deflate_init(opts)
+    compressed = :zlib.deflate(ctx, body, :finish)
+    :ok = :zlib.deflateEnd(ctx)
+    :zlib.close(ctx)
+
+    compressed_length =
+      if is_binary(compressed), do: byte_size(compressed), else: IO.iodata_length(compressed)
+
+    {[{"content-encoding", encoding} | headers], compressed, compressed_length,
+     {"gzip", body_length}}
+  end
+
+  defp do_compress_one_shot(["deflate" | _rest], http_opts, headers, body, body_length) do
+    opts = opt(http_opts, :deflate_options, [])
+    ctx = deflate_init(opts)
+    compressed = :zlib.deflate(ctx, body, :finish)
+    :ok = :zlib.deflateEnd(ctx)
+    :zlib.close(ctx)
+
+    compressed_length =
+      if is_binary(compressed), do: byte_size(compressed), else: IO.iodata_length(compressed)
+
+    {[{"content-encoding", "deflate"} | headers], compressed, compressed_length,
+     {"deflate", body_length}}
+  end
+
+  defp do_compress_one_shot([_unsupported | rest], http_opts, headers, body, body_length) do
+    do_compress_one_shot(rest, http_opts, headers, body, body_length)
+  end
+
+  defp opt([], _key, default), do: default
+  defp opt(opts, key, default), do: Keyword.get(opts, key, default)
+
   # `body_length` is the length of the body to be sent, or nil for a streamed response whose length
   # is not yet known. Streamed responses are compressed whatever their eventual length
   def new(adapter, status, headers, body_length, streamable \\ false) do
-    response_content_encoding_header = Bandit.Headers.get_header(headers, "content-encoding")
-
     headers = maybe_add_vary_header(adapter, status, headers)
 
     # 206 responses are excluded since compressing them would change the bytes relative to the
     # content-range the response advertises against the identity representation, corrupting
     # range reassembly at the client
     if status not in [204, 206, 304] && adapter.content_encodings != [] &&
-         is_nil(response_content_encoding_header) &&
-         !response_has_strong_etag(headers) && !response_indicates_no_transform(headers) &&
          body_worth_compressing?(body_length, adapter.opts.http) &&
+         is_nil(Bandit.Headers.get_header(headers, "content-encoding")) &&
+         !response_has_strong_etag(headers) && !response_indicates_no_transform(headers) &&
          compressible_content_type?(headers, adapter.opts.http) do
       # Not every encoding can be used for every response (zstd can't compress chunked responses
       # before OTP 29), so use the first acceptable encoding that can
@@ -185,7 +278,13 @@ defmodule Bandit.Compression do
   defp candidate_encodings(adapter, false = _streamable), do: adapter.content_encodings
 
   defp maybe_add_vary_header(adapter, status, headers) do
-    if status != 204 && Keyword.get(adapter.opts.http, :compress, true) &&
+    compress? =
+      case adapter.opts.http do
+        [] -> true
+        http_opts -> Keyword.get(http_opts, :compress, true)
+      end
+
+    if status != 204 && compress? &&
          !Bandit.Headers.header_contains_token?(headers, "vary", "accept-encoding"),
        do: [{"vary", "accept-encoding"} | headers],
        else: headers
@@ -193,6 +292,7 @@ defmodule Bandit.Compression do
 
   defp body_worth_compressing?(nil, _http_opts), do: true
   defp body_worth_compressing?(0, _http_opts), do: false
+  defp body_worth_compressing?(body_length, []), do: body_length >= @default_compress_threshold
 
   defp body_worth_compressing?(body_length, http_opts),
     do: body_length >= Keyword.get(http_opts, :compress_threshold, @default_compress_threshold)
@@ -207,17 +307,29 @@ defmodule Bandit.Compression do
       content_type ->
         media_type =
           content_type
-          |> :binary.split(";")
-          |> hd()
+          |> extract_media_type()
           |> String.trim()
           |> String.downcase(:ascii)
 
-        incompressible =
-          Keyword.get(http_opts, :incompressible_content_types, @incompressible_content_types)
-
-        media_type not in incompressible
+        case Keyword.fetch(http_opts, :incompressible_content_types) do
+          {:ok, incompressible} -> media_type not in incompressible
+          :error -> not default_incompressible?(media_type)
+        end
     end
   end
+
+  defp extract_media_type(content_type) do
+    case :binary.match(content_type, ";") do
+      :nomatch -> content_type
+      {pos, 1} -> binary_part(content_type, 0, pos)
+    end
+  end
+
+  for type <- @incompressible_content_types do
+    defp default_incompressible?(unquote(type)), do: true
+  end
+
+  defp default_incompressible?(_type), do: false
 
   defp response_has_strong_etag(headers) do
     case Bandit.Headers.get_header(headers, "etag") do

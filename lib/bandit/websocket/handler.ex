@@ -49,19 +49,143 @@ defmodule Bandit.WebSocket.Handler do
     end
   end
 
+  @max_packet_out_bytes 16_384
+
   @impl ThousandIsland.Handler
+  def handle_data(
+        data,
+        socket,
+        %{extractor: %Extractor{mode: :header_parsing, header: <<>>, frame_parser: Frame}} = state
+      ) do
+    handle_direct_frames(data, socket, state.connection, state, [], 0)
+  end
+
   def handle_data(data, socket, state) do
     state.extractor
     |> Extractor.push_data(data)
-    |> pop_frame(socket, state)
+    |> pop_frame(socket, state.connection, state)
   end
 
-  defp pop_frame(extractor, socket, state) do
+  defp handle_direct_frames(<<>>, socket, connection, state, rev_out, _out_bytes) do
+    flush_out(socket, rev_out)
+    {:continue, %{state | connection: connection}}
+  end
+
+  defp handle_direct_frames(data, socket, connection, state, rev_out, out_bytes) do
+    extractor = state.extractor
+
+    case Frame.decode_next(data, extractor.max_frame_size, extractor.primitive_ops_module) do
+      {:text, true, false, payload, rest} ->
+        defer? = rest != <<>>
+
+        Connection.handle_text_fast(payload, socket, connection, defer?, rev_out)
+        |> continue_direct(rest, socket, state, rev_out, out_bytes)
+
+      {:binary, true, false, payload, rest} ->
+        defer? = rest != <<>>
+
+        Connection.handle_binary_fast(payload, socket, connection, defer?, rev_out)
+        |> continue_direct(rest, socket, state, rev_out, out_bytes)
+
+      {:continuation, fin?, payload, rest} ->
+        if fin?, do: flush_out(socket, rev_out), else: :ok
+        next_rev = if fin?, do: [], else: rev_out
+        next_bytes = if fin?, do: 0, else: out_bytes
+
+        Connection.handle_continuation_fast(fin?, payload, socket, connection)
+        |> continue_direct(rest, socket, state, next_rev, next_bytes)
+
+      {:text, fin?, compressed?, payload, rest} ->
+        flush_out(socket, rev_out)
+
+        %Frame.Text{fin: fin?, compressed: compressed?, data: payload}
+        |> Connection.handle_frame(socket, connection)
+        |> continue_direct(rest, socket, state, [], 0)
+
+      {:binary, fin?, compressed?, payload, rest} ->
+        flush_out(socket, rev_out)
+
+        %Frame.Binary{fin: fin?, compressed: compressed?, data: payload}
+        |> Connection.handle_frame(socket, connection)
+        |> continue_direct(rest, socket, state, [], 0)
+
+      {:frame, frame, rest} ->
+        flush_out(socket, rev_out)
+
+        Connection.handle_frame(frame, socket, connection)
+        |> continue_direct(rest, socket, state, [], 0)
+
+      {:error, reason} ->
+        flush_out(socket, rev_out)
+        error = {:deserializing, reason}
+        {:error, _reason, connection} = Connection.handle_error(error, socket, connection)
+        Bandit.Logger.maybe_log_websocket_protocol_error(error, connection)
+        {:error, {:shutdown, error}, %{state | connection: connection}}
+
+      :more ->
+        flush_out(socket, rev_out)
+
+        extractor
+        |> Extractor.push_data(data)
+        |> pop_frame(socket, connection, state)
+    end
+  end
+
+  defp continue_direct(
+         {:continue_buffered, encoded, len, connection},
+         rest,
+         socket,
+         state,
+         rev_out,
+         out_bytes
+       ) do
+    rev_out = [encoded | rev_out]
+    out_bytes = out_bytes + len
+
+    if out_bytes >= @max_packet_out_bytes do
+      flush_out(socket, rev_out)
+      handle_direct_frames(rest, socket, connection, state, [], 0)
+    else
+      handle_direct_frames(rest, socket, connection, state, rev_out, out_bytes)
+    end
+  end
+
+  defp continue_direct({:flushed, result}, rest, socket, state, _rev_out, _out_bytes) do
+    continue_direct(result, rest, socket, state, [], 0)
+  end
+
+  defp continue_direct({:continue, connection}, rest, socket, state, rev_out, out_bytes) do
+    handle_direct_frames(rest, socket, connection, state, rev_out, out_bytes)
+  end
+
+  defp continue_direct({:close, connection}, _rest, socket, state, rev_out, _out_bytes) do
+    flush_out(socket, rev_out)
+    {:close, %{state | connection: connection}}
+  end
+
+  defp continue_direct({:error, reason, connection}, _rest, socket, state, rev_out, _out_bytes) do
+    flush_out(socket, rev_out)
+    {:error, reason, %{state | connection: connection}}
+  end
+
+  defp flush_out(_socket, []), do: :ok
+
+  defp flush_out(socket, [single]) do
+    _ = ThousandIsland.Socket.send(socket, single)
+    :ok
+  end
+
+  defp flush_out(socket, rev_out) do
+    _ = ThousandIsland.Socket.send(socket, :lists.reverse(rev_out))
+    :ok
+  end
+
+  defp pop_frame(extractor, socket, connection, state) do
     case Extractor.pop_frame(extractor) do
       {extractor, {:ok, frame}} ->
-        case Connection.handle_frame(frame, socket, state.connection) do
+        case Connection.handle_frame(frame, socket, connection) do
           {:continue, connection} ->
-            pop_frame(extractor, socket, %{state | extractor: extractor, connection: connection})
+            pop_frame(extractor, socket, connection, state)
 
           {:close, connection} ->
             {:close, %{state | extractor: extractor, connection: connection}}
@@ -72,12 +196,12 @@ defmodule Bandit.WebSocket.Handler do
 
       {extractor, {:error, reason}} ->
         error = {:deserializing, reason}
-        {:error, _reason, connection} = Connection.handle_error(error, socket, state.connection)
+        {:error, _reason, connection} = Connection.handle_error(error, socket, connection)
         Bandit.Logger.maybe_log_websocket_protocol_error(error, connection)
         {:error, {:shutdown, error}, %{state | extractor: extractor, connection: connection}}
 
       {extractor, :more} ->
-        {:continue, %{state | extractor: extractor}}
+        {:continue, %{state | extractor: extractor, connection: connection}}
     end
   end
 

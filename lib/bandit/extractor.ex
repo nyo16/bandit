@@ -53,20 +53,22 @@ defmodule Bandit.Extractor do
   end
 
   @spec push_data(t(), binary()) :: t()
-  def push_data(%__MODULE__{} = state, data) do
-    case state do
-      %{mode: :header_parsing} ->
-        %{state | header: state.header <> data}
+  def push_data(%__MODULE__{mode: :header_parsing, header: <<>>} = state, data) do
+    %{state | header: data}
+  end
 
-      %{mode: :payload_parsing} ->
-        %{
-          state
-          | payload_pending: [state.payload_pending, data],
-            payload_pending_count: state.payload_pending_count + 1,
-            payload_length: state.payload_length + byte_size(data)
-        }
-        |> maybe_coalesce_payload()
-    end
+  def push_data(%__MODULE__{mode: :header_parsing} = state, data) do
+    %{state | header: state.header <> data}
+  end
+
+  def push_data(%__MODULE__{mode: :payload_parsing} = state, data) do
+    %{
+      state
+      | payload_pending: [state.payload_pending, data],
+        payload_pending_count: state.payload_pending_count + 1,
+        payload_length: state.payload_length + byte_size(data)
+    }
+    |> maybe_coalesce_payload()
   end
 
   defp maybe_coalesce_payload(%{payload_pending_count: count} = state)
@@ -80,12 +82,33 @@ defmodule Bandit.Extractor do
   @spec pop_frame(t()) :: {t(), :more | deserialize_result()}
   def pop_frame(state)
 
-  def pop_frame(%__MODULE__{mode: :header_parsing} = state) do
-    case state.frame_parser.header_and_payload_length(state.header, state.max_frame_size) do
+  def pop_frame(%__MODULE__{mode: :header_parsing, header: <<>>} = state) do
+    {state, :more}
+  end
+
+  def pop_frame(%__MODULE__{mode: :header_parsing, header: buffer} = state) do
+    case state.frame_parser.header_and_payload_length(buffer, state.max_frame_size) do
       {:ok, {header_length, required_length}} ->
-        state
-        |> transition_to_payload_parsing(header_length, required_length)
-        |> pop_frame()
+        total_length = header_length + required_length
+
+        if byte_size(buffer) >= total_length do
+          <<frame_bin::binary-size(^total_length), rest::binary>> = buffer
+          frame = state.frame_parser.deserialize(frame_bin, state.primitive_ops_module)
+          {%{state | header: rest}, frame}
+        else
+          payload_length = byte_size(buffer) - header_length
+
+          state = %{
+            state
+            | header: binary_part(buffer, 0, header_length),
+              payload: binary_part(buffer, header_length, payload_length),
+              payload_length: payload_length,
+              required_length: required_length,
+              mode: :payload_parsing
+          }
+
+          {state, :more}
+        end
 
       {:error, message} ->
         {state, {:error, message}}
@@ -108,40 +131,38 @@ defmodule Bandit.Extractor do
       # copies a list. A copy for each frame would make a packet of many small frames quadratic
       buffer =
         case state.payload_pending do
+          [] when is_binary(state.payload) -> state.payload
           [] -> IO.iodata_to_binary(state.payload)
           pending -> IO.iodata_to_binary([state.payload, pending])
         end
 
       <<payload::binary-size(^required_length), rest::binary>> = buffer
 
-      frame = state.frame_parser.deserialize(state.header <> payload, state.primitive_ops_module)
-      state = transition_to_header_parsing(state, rest)
+      frame =
+        if state.frame_parser == Bandit.WebSocket.Frame do
+          Bandit.WebSocket.Frame.deserialize_parts(
+            state.header,
+            payload,
+            state.primitive_ops_module
+          )
+        else
+          state.frame_parser.deserialize(state.header <> payload, state.primitive_ops_module)
+        end
+
+      state = %{
+        state
+        | header: rest,
+          payload: [],
+          payload_pending: [],
+          payload_pending_count: 0,
+          payload_length: 0,
+          required_length: 0,
+          mode: :header_parsing
+      }
 
       {state, frame}
     else
       {state, :more}
     end
-  end
-
-  defp transition_to_payload_parsing(state, header_length, required_length) do
-    payload_length = byte_size(state.header) - header_length
-
-    state
-    |> Map.put(:header, binary_part(state.header, 0, header_length))
-    |> Map.put(:payload, binary_part(state.header, header_length, payload_length))
-    |> Map.put(:payload_length, payload_length)
-    |> Map.put(:required_length, required_length)
-    |> Map.put(:mode, :payload_parsing)
-  end
-
-  defp transition_to_header_parsing(state, rest) do
-    state
-    |> Map.put(:header, rest)
-    |> Map.put(:payload, [])
-    |> Map.put(:payload_pending, [])
-    |> Map.put(:payload_pending_count, 0)
-    |> Map.put(:payload_length, 0)
-    |> Map.put(:required_length, 0)
-    |> Map.put(:mode, :header_parsing)
   end
 end

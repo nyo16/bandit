@@ -30,39 +30,40 @@ defmodule Bandit.Adapter do
           compression_context: Bandit.Compression.t() | nil,
           upgrade: nil | {:websocket, opts :: keyword(), websocket_opts :: keyword()},
           expect_continue: boolean(),
-          metrics: %{},
+          metrics: map(),
           opts: %{
             required(:http) => Bandit.http_options(),
             required(:websocket) => Bandit.websocket_options()
           }
         }
 
-  def init(owner_pid, transport, method, headers, opts) do
+  def init(owner_pid, transport, method, headers, opts, version \\ nil) do
+    accept_encoding = Bandit.Headers.get_header(headers, "accept-encoding")
+    expect = Bandit.Headers.get_header(headers, "expect")
+    init_extracted(owner_pid, transport, method, accept_encoding, expect, opts, version)
+  end
+
+  @doc false
+  def init_extracted(owner_pid, transport, method, accept_encoding, expect, opts, version) do
+    version = version || Bandit.HTTPTransport.version(transport)
+
     content_encodings =
-      Bandit.Compression.negotiate_content_encodings(
-        Bandit.Headers.get_header(headers, "accept-encoding"),
-        opts.http
-      )
+      Bandit.Compression.negotiate_content_encodings(accept_encoding, opts.http)
+
+    expect_continue =
+      expect != nil and version in [:"HTTP/1.1", :"HTTP/2"] and
+        Bandit.Headers.ascii_iequal_lower?(expect, "100-continue")
 
     %__MODULE__{
       transport: transport,
       owner_pid: owner_pid,
       method: method,
       content_encodings: content_encodings,
-      expect_continue: expect_continue?(headers, Bandit.HTTPTransport.version(transport)),
-      metrics: %{req_header_end_time: Bandit.Telemetry.monotonic_time()},
+      expect_continue: expect_continue,
+      metrics: %{req_header_end_time: :erlang.monotonic_time()},
       opts: opts
     }
   end
-
-  defp expect_continue?(headers, version) when version in [:"HTTP/1.1", :"HTTP/2"] do
-    headers |> Bandit.Headers.get_header("expect") |> safe_downcase() == "100-continue"
-  end
-
-  defp expect_continue?(_headers, _version), do: false
-
-  defp safe_downcase(nil), do: nil
-  defp safe_downcase(str), do: String.downcase(str, :ascii)
 
   @impl Plug.Conn.Adapter
   def read_req_body(%__MODULE__{} = adapter, opts) do
@@ -70,26 +71,34 @@ defmodule Bandit.Adapter do
     adapter = maybe_send_continue(adapter)
 
     metrics =
-      adapter.metrics
-      |> Map.put_new_lazy(:req_body_start_time, &Bandit.Telemetry.monotonic_time/0)
+      case adapter.metrics do
+        %{req_body_start_time: _} ->
+          adapter.metrics
+
+        m ->
+          Map.put(m, :req_body_start_time, :erlang.monotonic_time())
+      end
 
     case Bandit.HTTPTransport.read_data(adapter.transport, opts) do
       {:ok, body, transport} ->
-        body = IO.iodata_to_binary(body)
+        body = if is_binary(body), do: body, else: IO.iodata_to_binary(body)
 
         metrics =
           metrics
-          |> Map.update(:req_body_bytes, byte_size(body), &(&1 + byte_size(body)))
-          |> Map.put(:req_body_end_time, Bandit.Telemetry.monotonic_time())
+          |> Map.put(:req_body_bytes, Map.get(metrics, :req_body_bytes, 0) + byte_size(body))
+          |> Map.put(:req_body_end_time, :erlang.monotonic_time())
 
         {:ok, body, %{adapter | transport: transport, metrics: metrics}}
 
       {:more, body, transport} ->
-        body = IO.iodata_to_binary(body)
+        body = if is_binary(body), do: body, else: IO.iodata_to_binary(body)
 
         metrics =
-          metrics
-          |> Map.update(:req_body_bytes, byte_size(body), &(&1 + byte_size(body)))
+          Map.put(
+            metrics,
+            :req_body_bytes,
+            Map.get(metrics, :req_body_bytes, 0) + byte_size(body)
+          )
 
         {:more, body, %{adapter | transport: transport, metrics: metrics}}
     end
@@ -117,32 +126,133 @@ defmodule Bandit.Adapter do
   @impl Plug.Conn.Adapter
   def send_resp(%__MODULE__{} = adapter, status, headers, body) do
     validate_calling_process!(adapter)
-    start_time = Bandit.Telemetry.monotonic_time()
+    start_time = :erlang.monotonic_time()
 
-    body_length = IO.iodata_length(body)
-    {headers, compression_context} = Bandit.Compression.new(adapter, status, headers, body_length)
-    {encoded_body, compression_metrics} = Bandit.Compression.close(compression_context, body)
+    body_length = if is_binary(body), do: byte_size(body), else: IO.iodata_length(body)
 
-    # An uncompressed body is the one we already measured, so do not walk it a second time
-    encoded_length =
-      if compression_context.method == :identity,
-        do: body_length,
-        else: IO.iodata_length(encoded_body)
+    {headers, encoded_body, encoded_length, compression_info} =
+      Bandit.Compression.compress(adapter, status, headers, body, body_length)
 
-    headers = Bandit.Headers.add_content_length(headers, encoded_length, status, adapter.method)
+    {has_cl?, has_date?, resp_conn} = Bandit.Headers.scan_resp_headers(headers)
+
+    headers =
+      Bandit.Headers.add_content_length_scanned(
+        headers,
+        has_cl?,
+        encoded_length,
+        status,
+        adapter.method
+      )
+
+    headers = if has_date?, do: headers, else: [Bandit.Clock.date_header() | headers]
+
+    {headers, resp_conn} =
+      if adapter.expect_continue and status not in 100..199 and
+           get_http_protocol(adapter) == :"HTTP/1.1" and is_nil(resp_conn) do
+        {[{"connection", "close"} | headers], "close"}
+      else
+        {headers, resp_conn}
+      end
+
+    send_body? = send_resp_body?(adapter.method, status)
+
+    {socket, data_size} =
+      case adapter.transport do
+        %Bandit.HTTP1.Socket{write_state: :unsent} = h1_socket when send_body? ->
+          close_connect? = adapter.method == "CONNECT" and status in 200..299
+
+          socket =
+            Bandit.HTTPTransport.Bandit.HTTP1.Socket.send_resp_raw(
+              h1_socket,
+              status,
+              headers,
+              encoded_body,
+              close_connect?,
+              resp_conn
+            )
+
+          {socket, encoded_length}
+
+        transport ->
+          body_disposition = if send_body?, do: :raw, else: :no_body
+
+          socket =
+            Bandit.HTTPTransport.send_headers(transport, status, headers, body_disposition)
+            |> maybe_close_for_connect(adapter.method, status)
+
+          if send_body? do
+            {Bandit.HTTPTransport.send_data(socket, encoded_body, true), encoded_length}
+          else
+            {socket, 0}
+          end
+      end
+
+    end_time = :erlang.monotonic_time()
 
     metrics =
-      adapter.metrics
-      |> Map.put(:resp_start_time, start_time)
-      |> Map.merge(compression_metrics)
+      build_send_resp_metrics(adapter.metrics, start_time, end_time, data_size, compression_info)
 
-    adapter =
-      %{adapter | metrics: metrics}
-      |> send_headers(status, headers, :raw)
-      |> send_data(encoded_body, true)
-
+    adapter = %{adapter | status: status, transport: socket, metrics: metrics}
     send(adapter.owner_pid, @already_sent)
     {:ok, nil, adapter}
+  end
+
+  defp build_send_resp_metrics(
+         %{req_header_end_time: req_header_end_time} = old_metrics,
+         start_time,
+         end_time,
+         data_size,
+         nil
+       )
+       when map_size(old_metrics) == 1 do
+    %{
+      req_header_end_time: req_header_end_time,
+      resp_start_time: start_time,
+      resp_body_bytes: data_size,
+      resp_end_time: end_time
+    }
+  end
+
+  defp build_send_resp_metrics(
+         %{req_header_end_time: req_header_end_time} = old_metrics,
+         start_time,
+         end_time,
+         data_size,
+         {method_str, uncompressed_bytes}
+       )
+       when map_size(old_metrics) == 1 do
+    %{
+      req_header_end_time: req_header_end_time,
+      resp_start_time: start_time,
+      resp_body_bytes: data_size,
+      resp_end_time: end_time,
+      resp_compression_method: method_str,
+      resp_uncompressed_body_bytes: uncompressed_bytes
+    }
+  end
+
+  defp build_send_resp_metrics(old_metrics, start_time, end_time, data_size, nil) do
+    Map.merge(old_metrics, %{
+      resp_start_time: start_time,
+      resp_body_bytes: Map.get(old_metrics, :resp_body_bytes, 0) + data_size,
+      resp_end_time: end_time
+    })
+  end
+
+  defp build_send_resp_metrics(
+         old_metrics,
+         start_time,
+         end_time,
+         data_size,
+         {method_str, uncompressed_bytes}
+       ) do
+    Map.merge(old_metrics, %{
+      resp_start_time: start_time,
+      resp_body_bytes: Map.get(old_metrics, :resp_body_bytes, 0) + data_size,
+      resp_end_time: end_time,
+      resp_compression_method: method_str,
+      resp_uncompressed_body_bytes: uncompressed_bytes
+    })
   end
 
   @impl Plug.Conn.Adapter
@@ -158,9 +268,9 @@ defmodule Bandit.Adapter do
     if is_number(length) && length <= 0, do: raise("Length cannot be zero or negative")
 
     validate_calling_process!(adapter)
-    start_time = Bandit.Telemetry.monotonic_time()
+    start_time = :erlang.monotonic_time()
     {:ok, fileinfo} = :file.read_file_info(path, [:raw, time: :universal])
-    %File.Stat{type: :regular, size: size} = File.Stat.from_record(fileinfo)
+    {:file_info, size, :regular, _, _, _, _, _, _, _, _, _, _, _} = fileinfo
     length = if length == :all, do: size - offset, else: length
 
     if length >= 0 and offset + length <= size do
@@ -173,10 +283,11 @@ defmodule Bandit.Adapter do
           else: {adapter.transport, 0}
 
       metrics =
-        adapter.metrics
-        |> Map.put(:resp_body_bytes, bytes_actually_written)
-        |> Map.put(:resp_start_time, start_time)
-        |> Map.put(:resp_end_time, Bandit.Telemetry.monotonic_time())
+        Map.merge(adapter.metrics, %{
+          resp_body_bytes: bytes_actually_written,
+          resp_start_time: start_time,
+          resp_end_time: :erlang.monotonic_time()
+        })
 
       send(adapter.owner_pid, @already_sent)
       {:ok, nil, %{adapter | transport: socket, metrics: metrics}}
@@ -188,7 +299,7 @@ defmodule Bandit.Adapter do
   @impl Plug.Conn.Adapter
   def send_chunked(%__MODULE__{} = adapter, status, headers) do
     validate_calling_process!(adapter)
-    start_time = Bandit.Telemetry.monotonic_time()
+    start_time = :erlang.monotonic_time()
     metrics = Map.put(adapter.metrics, :resp_start_time, start_time)
 
     # When the caller declares a content-length up front, stream a
@@ -224,26 +335,36 @@ defmodule Bandit.Adapter do
     # chunk/2 is unique among Plug.Conn.Adapter's sending callbacks in that it can return an error
     # tuple instead of just raising or dying on error. Rescue here to implement this
     try do
-      if Bandit.SocketHelpers.iodata_empty?(chunk) do
-        {encoded_chunk, compression_metrics} =
-          Bandit.Compression.close(adapter.compression_context)
+      chunk_size = if is_binary(chunk), do: byte_size(chunk), else: IO.iodata_length(chunk)
 
-        adapter = %{adapter | metrics: Map.merge(adapter.metrics, compression_metrics)}
+      if chunk_size == 0 do
+        if adapter.compression_context.method == :identity do
+          {:ok, nil, send_data_with_size(adapter, "", 0, true)}
+        else
+          {encoded_chunk, compression_metrics} =
+            Bandit.Compression.close(adapter.compression_context)
 
-        adapter =
-          if encoded_chunk != [] do
-            send_data(adapter, encoded_chunk, false)
-          else
-            adapter
-          end
+          adapter = %{adapter | metrics: Map.merge(adapter.metrics, compression_metrics)}
 
-        {:ok, nil, send_data(adapter, "", true)}
+          adapter =
+            if encoded_chunk != [] do
+              send_data(adapter, encoded_chunk, false)
+            else
+              adapter
+            end
+
+          {:ok, nil, send_data_with_size(adapter, "", 0, true)}
+        end
       else
-        {encoded_chunk, compression_context} =
-          Bandit.Compression.compress_chunk(chunk, adapter.compression_context)
+        if adapter.compression_context.method == :identity do
+          {:ok, nil, send_data_with_size(adapter, chunk, chunk_size, false)}
+        else
+          {encoded_chunk, compression_context} =
+            Bandit.Compression.compress_chunk(chunk, adapter.compression_context)
 
-        adapter = %{adapter | compression_context: compression_context}
-        {:ok, nil, send_data(adapter, encoded_chunk, false)}
+          adapter = %{adapter | compression_context: compression_context}
+          {:ok, nil, send_data(adapter, encoded_chunk, false)}
+        end
       end
     rescue
       error in Bandit.TransportError -> {:error, error.error}
@@ -254,6 +375,7 @@ defmodule Bandit.Adapter do
   @impl Plug.Conn.Adapter
   def inform(%__MODULE__{} = adapter, status, headers) do
     validate_calling_process!(adapter)
+
     # It's a bit weird to be casing on the underlying version here, but whether or not to send
     # an informational response is actually defined in RFC9110§15.2 so we consider it as an aspect
     # of semantics that belongs here and not in the underlying transport
@@ -262,11 +384,27 @@ defmodule Bandit.Adapter do
     else
       adapter = if status == 100, do: %{adapter | expect_continue: false}, else: adapter
 
-      # inform/3 is unique in that headers comes in as a keyword list
-      headers = Enum.map(headers, fn {header, value} -> {to_string(header), value} end)
+      # inform/3 headers may come in as a keyword list (atoms) or already-stringified tuples
+      headers = normalize_inform_headers(headers)
       {:ok, send_headers(adapter, status, headers, :inform)}
     end
   end
+
+  defp normalize_inform_headers([]), do: []
+
+  defp normalize_inform_headers([{header, _value} | _rest] = headers) when is_binary(header) do
+    if all_binary_keys?(headers),
+      do: headers,
+      else: Enum.map(headers, fn {h, v} -> {to_string(h), v} end)
+  end
+
+  defp normalize_inform_headers(headers) do
+    Enum.map(headers, fn {header, value} -> {to_string(header), value} end)
+  end
+
+  defp all_binary_keys?([]), do: true
+  defp all_binary_keys?([{k, _} | rest]) when is_binary(k), do: all_binary_keys?(rest)
+  defp all_binary_keys?(_), do: false
 
   defp send_headers(adapter, status, headers, body_disposition) do
     headers =
@@ -295,19 +433,32 @@ defmodule Bandit.Adapter do
   end
 
   defp send_data(adapter, data, end_request) do
-    {socket, data_size} =
+    if send_resp_body?(adapter) do
+      data_size = if is_binary(data), do: byte_size(data), else: IO.iodata_length(data)
+      send_data_with_size(adapter, data, data_size, end_request)
+    else
+      send_data_with_size(adapter, data, 0, end_request)
+    end
+  end
+
+  defp send_data_with_size(adapter, data, data_size, end_request) do
+    {socket, actual_size} =
       if send_resp_body?(adapter) do
-        {Bandit.HTTPTransport.send_data(adapter.transport, data, end_request),
-         IO.iodata_length(data)}
+        {Bandit.HTTPTransport.send_data(adapter.transport, data, end_request), data_size}
       else
         {adapter.transport, 0}
       end
 
-    metrics = Map.update(adapter.metrics, :resp_body_bytes, data_size, &(&1 + data_size))
+    metrics =
+      Map.put(
+        adapter.metrics,
+        :resp_body_bytes,
+        Map.get(adapter.metrics, :resp_body_bytes, 0) + actual_size
+      )
 
     metrics =
       if end_request,
-        do: Map.put(metrics, :resp_end_time, Bandit.Telemetry.monotonic_time()),
+        do: Map.put(metrics, :resp_end_time, :erlang.monotonic_time()),
         else: metrics
 
     %{adapter | transport: socket, metrics: metrics}
@@ -334,10 +485,12 @@ defmodule Bandit.Adapter do
 
   defp maybe_close_for_connect(socket, _method, _status), do: socket
 
-  defp send_resp_body?(%{method: "HEAD"}), do: false
-  defp send_resp_body?(%{status: 204}), do: false
-  defp send_resp_body?(%{status: 304}), do: false
-  defp send_resp_body?(_adapter), do: true
+  defp send_resp_body?(%{method: method, status: status}), do: send_resp_body?(method, status)
+
+  defp send_resp_body?("HEAD", _status), do: false
+  defp send_resp_body?(_method, 204), do: false
+  defp send_resp_body?(_method, 304), do: false
+  defp send_resp_body?(_method, _status), do: true
 
   @impl Plug.Conn.Adapter
   def upgrade(%__MODULE__{} = adapter, protocol, opts) do

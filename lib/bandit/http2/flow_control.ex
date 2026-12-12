@@ -64,8 +64,10 @@ defmodule Bandit.HTTP2.FlowControl do
   #
   # All times are in ms of `:erlang.monotonic_time(:millisecond)`
   @spec extend_send_deadline(integer(), non_neg_integer(), integer(), pos_integer()) :: integer()
-  def extend_send_deadline(deadline, bytes_sent, now, timeout) do
+  def extend_send_deadline(deadline, bytes_sent, now, timeout)
+      when is_integer(deadline) and is_integer(bytes_sent) and is_integer(now) and
+             is_integer(timeout) do
     credit = div(bytes_sent * 1000, @min_send_rate)
-    Enum.min([deadline + credit, now + timeout])
+    min(deadline + credit, now + timeout)
   end
 end

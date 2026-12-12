@@ -53,6 +53,166 @@ defmodule Bandit.HTTP1.Socket do
 
     @max_chunk_size_byte_count 16
 
+    # Standard HTTP header atoms returned by `:erlang.decode_packet(:httph_bin, ...)`.
+    # Precomputing their lowercase binary equivalents at compile time avoids `to_string/1`
+    # and `String.downcase/2` allocations for standard headers on every request.
+    @standard_header_atoms [
+      :"Cache-Control",
+      :Connection,
+      :Date,
+      :Pragma,
+      :"Transfer-Encoding",
+      :Upgrade,
+      :Via,
+      :Accept,
+      :"Accept-Charset",
+      :"Accept-Encoding",
+      :"Accept-Language",
+      :Authorization,
+      :From,
+      :Host,
+      :"If-Modified-Since",
+      :"If-Match",
+      :"If-None-Match",
+      :"If-Range",
+      :"If-Unmodified-Since",
+      :"Max-Forwards",
+      :"Proxy-Authorization",
+      :Range,
+      :Referer,
+      :"User-Agent",
+      :Age,
+      :Location,
+      :"Proxy-Authenticate",
+      :Public,
+      :"Retry-After",
+      :Server,
+      :Vary,
+      :Warning,
+      :"Www-Authenticate",
+      :Allow,
+      :"Content-Base",
+      :"Content-Encoding",
+      :"Content-Language",
+      :"Content-Length",
+      :"Content-Location",
+      :"Content-Md5",
+      :"Content-Range",
+      :"Content-Type",
+      :Etag,
+      :Expires,
+      :"Last-Modified",
+      :"Accept-Ranges",
+      :"Set-Cookie",
+      :"Set-Cookie2",
+      :"X-Forwarded-For",
+      :Cookie,
+      :"Keep-Alive",
+      :"Proxy-Connection"
+    ]
+
+    # Common modern HTTP header binaries not in `:erlang.decode_packet`'s built-in atom table.
+    @common_header_binaries [
+      "Origin",
+      "Sec-Fetch-Dest",
+      "Sec-Fetch-Mode",
+      "Sec-Fetch-Site",
+      "Sec-Fetch-User",
+      "Sec-Ch-Ua",
+      "Sec-Ch-Ua-Mobile",
+      "Sec-Ch-Ua-Platform",
+      "Upgrade-Insecure-Requests",
+      "DNT",
+      "Priority",
+      "TE",
+      "X-Requested-With",
+      "X-Forwarded-Proto",
+      "X-Forwarded-Host",
+      "X-Forwarded-Port",
+      "X-Real-IP",
+      "X-Real-Ip",
+      "X-Request-Id",
+      "X-Request-ID",
+      "Forwarded",
+      "Sec-WebSocket-Key",
+      "Sec-WebSocket-Version",
+      "Sec-WebSocket-Extensions",
+      "Sec-WebSocket-Protocol"
+    ]
+
+    @compile {:inline,
+              method_to_string: 1,
+              trim_trailing_ows: 1,
+              validate_field_value!: 1,
+              normalize_header_name: 1,
+              track_special_header: 3}
+    # Pre-built HTTP/1.1 and HTTP/1.0 status lines for all standard status codes.
+    @standard_status_codes [
+      100,
+      101,
+      102,
+      103,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      226,
+      300,
+      301,
+      302,
+      303,
+      304,
+      305,
+      306,
+      307,
+      308,
+      400,
+      401,
+      402,
+      403,
+      404,
+      405,
+      406,
+      407,
+      408,
+      409,
+      410,
+      411,
+      412,
+      413,
+      414,
+      415,
+      416,
+      417,
+      418,
+      421,
+      422,
+      423,
+      424,
+      425,
+      426,
+      428,
+      429,
+      431,
+      451,
+      500,
+      501,
+      502,
+      503,
+      504,
+      505,
+      506,
+      507,
+      508,
+      510,
+      511
+    ]
+
     def peer_data(%@for{} = socket), do: Bandit.SocketHelpers.peer_data(socket.socket)
 
     def sock_data(%@for{} = socket), do: Bandit.SocketHelpers.sock_data(socket.socket)
@@ -62,31 +222,59 @@ defmodule Bandit.HTTP1.Socket do
     def version(%@for{} = socket), do: socket.version
 
     def read_headers(%@for{read_state: :unread} = socket) do
-      {method, request_target, socket} = do_read_request_line!(socket)
-      {headers, socket} = do_read_headers!(socket)
-      content_length = get_content_length!(headers)
-      body_encoding = headers |> get_transfer_encoding!() |> validate_transfer_encoding!()
-      request_connection_header = safe_downcase(Bandit.Headers.get_header(headers, "connection"))
-      socket = %{socket | request_connection_header: request_connection_header}
+      http_1_opts = socket.opts.http_1
+
+      {method, request_target, version, rest} =
+        do_read_request_line!(socket.socket, socket.buffer, http_1_opts)
+
+      {headers, raw_cl, raw_te, request_connection_header, rest} =
+        do_read_headers_raw!(socket.socket, rest, http_1_opts, :lf)
+
+      content_length = resolve_content_length!(raw_cl)
+      body_encoding = raw_te |> resolve_transfer_encoding!() |> validate_transfer_encoding!()
 
       case {content_length, body_encoding} do
         {nil, nil} ->
           # No body, so just go straight to 'read'
-          {:ok, method, request_target, headers, %{socket | read_state: :read}}
+          socket = %{
+            socket
+            | buffer: rest,
+              version: version,
+              request_connection_header: request_connection_header,
+              read_state: :read
+          }
+
+          {:ok, method, request_target, headers, socket}
 
         {content_length, nil} ->
-          socket = %{socket | read_state: :headers_read, unread_content_length: content_length}
+          socket = %{
+            socket
+            | buffer: rest,
+              version: version,
+              request_connection_header: request_connection_header,
+              read_state: :headers_read,
+              unread_content_length: content_length
+          }
+
           {:ok, method, request_target, headers, socket}
 
         {nil, body_encoding} ->
           # Per RFC9112§6.1, a server that receives an HTTP/1.0 message with a
           # Transfer-Encoding header field MUST treat the message as if the framing is
           # faulty and close the connection after processing the message.
-          if socket.version == :"HTTP/1.0" do
+          if version == :"HTTP/1.0" do
             request_error!("Transfer-encoding is not valid for HTTP/1.0 requests (RFC9112§6.1)")
           end
 
-          socket = %{socket | read_state: :headers_read, body_encoding: body_encoding}
+          socket = %{
+            socket
+            | buffer: rest,
+              version: version,
+              request_connection_header: request_connection_header,
+              read_state: :headers_read,
+              body_encoding: body_encoding
+          }
+
           {:ok, method, request_target, headers, socket}
 
         {_content_length, _body_encoding} ->
@@ -96,28 +284,37 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    defp do_read_request_line!(socket, request_target \\ nil) do
-      packet_size = Keyword.get(socket.opts.http_1, :max_request_line_length, 10_000)
+    defp do_read_request_line!(ti_socket, buffer, http_1_opts) do
+      decode_opts = [packet_size: opt(http_1_opts, :max_request_line_length, 10_000)]
+      do_read_request_line_loop!(ti_socket, buffer, decode_opts)
+    end
 
-      case :erlang.decode_packet(:http_bin, socket.buffer, packet_size: packet_size) do
+    defp do_read_request_line_loop!(ti_socket, buffer, decode_opts) do
+      case :erlang.decode_packet(:http_bin, buffer, decode_opts) do
         {:more, _len} ->
-          chunk = read_available!(socket.socket, socket.socket.read_timeout)
-          do_read_request_line!(%{socket | buffer: socket.buffer <> chunk}, request_target)
+          chunk = read_available!(ti_socket, ti_socket.read_timeout)
+          do_read_request_line_loop!(ti_socket, buffer <> chunk, decode_opts)
 
-        {:ok, {:http_request, method, request_target, version}, rest} ->
-          request_line = binary_part(socket.buffer, 0, byte_size(socket.buffer) - byte_size(rest))
-          version = get_version!(version, request_line)
-          # decode_packet is inconsistent about atom/string method returns
-          method = to_string(method)
-          request_target = resolve_request_target!(request_target, method, request_line)
-          validate_request_line!(method, request_target)
-          socket = %{socket | buffer: rest, version: version}
-          {method, request_target, socket}
+        {:ok, {:http_request, raw_method, raw_target, version}, rest} ->
+          request_line_len = byte_size(buffer) - byte_size(rest)
+          method = method_to_string(raw_method)
+
+          {version, request_target} =
+            fast_parse_request_line!(
+              version,
+              raw_method,
+              method,
+              raw_target,
+              buffer,
+              request_line_len
+            )
+
+          {method, request_target, version, rest}
 
         {:ok, {:http_error, "\r\n"}, rest} ->
           # RFC9112§2.2: servers SHOULD ignore at least one empty line (CRLF) received
           # prior to the request line
-          do_read_request_line!(%{socket | buffer: rest}, request_target)
+          do_read_request_line_loop!(ti_socket, rest, decode_opts)
 
         {:ok, {:http_error, reason}, _rest} ->
           request_error!("Request line HTTP error: #{inspect(reason)}")
@@ -130,12 +327,93 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
+    defp fast_parse_request_line!(
+           {1, 1},
+           raw_method,
+           method,
+           {:abs_path, path},
+           buffer,
+           request_line_len
+         )
+         when is_atom(raw_method) do
+      method_len = byte_size(method)
+      path_len = byte_size(path)
+
+      if request_line_len == method_len + path_len + 12 and
+           binary_part(buffer, 0, method_len) == method and
+           :binary.at(buffer, method_len) == ?\s and
+           binary_part(buffer, method_len + 1, path_len) == path and
+           binary_part(buffer, method_len + path_len + 1, 11) == " HTTP/1.1\r\n" do
+        if Bandit.Headers.request_line_component_valid?(path) do
+          {:"HTTP/1.1", {nil, nil, nil, path}}
+        else
+          request_error!("Request line contains invalid characters (RFC9112§3.2)")
+        end
+      else
+        slow_parse_request_line!(
+          {1, 1},
+          raw_method,
+          method,
+          {:abs_path, path},
+          buffer,
+          request_line_len
+        )
+      end
+    end
+
+    defp fast_parse_request_line!(
+           version,
+           raw_method,
+           method,
+           raw_target,
+           buffer,
+           request_line_len
+         ) do
+      slow_parse_request_line!(version, raw_method, method, raw_target, buffer, request_line_len)
+    end
+
+    defp slow_parse_request_line!(
+           version,
+           raw_method,
+           method,
+           raw_target,
+           buffer,
+           request_line_len
+         ) do
+      request_line = binary_part(buffer, 0, request_line_len)
+      version = get_version!(version, request_line)
+      request_target = resolve_request_target!(raw_target, method, request_line)
+      validate_request_line!(raw_method, method, request_target)
+      {version, request_target}
+    end
+
+    defp method_to_string(:GET), do: "GET"
+    defp method_to_string(:POST), do: "POST"
+    defp method_to_string(:PUT), do: "PUT"
+    defp method_to_string(:DELETE), do: "DELETE"
+    defp method_to_string(:HEAD), do: "HEAD"
+    defp method_to_string(:OPTIONS), do: "OPTIONS"
+    defp method_to_string(:TRACE), do: "TRACE"
+    defp method_to_string(method) when is_binary(method), do: method
+    defp method_to_string(method), do: to_string(method)
+
     # RFC9112§3.2 - the request-target may not contain CTLs or whitespace. We check the method
     # and every component of the request-target, since all of them reach the Plug.Conn
-    defp validate_request_line!(method, {scheme, host, port, path}) do
-      [method, scheme, host, port, path]
-      |> Enum.all?(&Bandit.Headers.request_line_component_valid?/1)
-      |> if do
+    defp validate_request_line!(raw_method, _method, {nil, nil, nil, path})
+         when is_atom(raw_method) do
+      if Bandit.Headers.request_line_component_valid?(path) do
+        :ok
+      else
+        request_error!("Request line contains invalid characters (RFC9112§3.2)")
+      end
+    end
+
+    defp validate_request_line!(_raw_method, method, {scheme, host, port, path}) do
+      if Bandit.Headers.request_line_component_valid?(method) and
+           Bandit.Headers.request_line_component_valid?(scheme) and
+           Bandit.Headers.request_line_component_valid?(host) and
+           Bandit.Headers.request_line_component_valid?(port) and
+           Bandit.Headers.request_line_component_valid?(path) do
         :ok
       else
         request_error!("Request line contains invalid characters (RFC9112§3.2)")
@@ -148,7 +426,73 @@ defmodule Bandit.HTTP1.Socket do
     # reads such a request line differently can disagree with us about the target, or about how
     # the message is framed. Thus require the line to be exactly three words, the last of which
     # is the version text
-    defp get_version!(version, request_line) when version in [{1, 1}, {1, 0}] do
+    defp get_version!({1, 1}, request_line) do
+      if exact_three_words_version?(request_line, "HTTP/1.1") do
+        :"HTTP/1.1"
+      else
+        request_line_version_error!({1, 1}, request_line)
+      end
+    end
+
+    defp get_version!({1, 0}, request_line) do
+      if exact_three_words_version?(request_line, "HTTP/1.0") do
+        :"HTTP/1.0"
+      else
+        request_line_version_error!({1, 0}, request_line)
+      end
+    end
+
+    defp get_version!(other, _request_line),
+      do: request_error!("Invalid HTTP version: #{inspect(other)}")
+
+    defp exact_three_words_version?(line, expected_version) do
+      case line |> skip_line_ws() |> skip_line_word() do
+        {:ok, rest1} ->
+          case rest1 |> require_line_ws() |> skip_line_word() do
+            {:ok, rest2} ->
+              case require_line_ws(rest2) do
+                <<^expected_version::binary-size(8), tail::binary>> ->
+                  valid_version_tail?(tail)
+
+                _ ->
+                  false
+              end
+
+            :error ->
+              false
+          end
+
+        :error ->
+          false
+      end
+    end
+
+    defp skip_line_ws(<<c, rest::binary>>) when c in [?\s, ?\t], do: skip_line_ws(rest)
+    defp skip_line_ws(rest), do: rest
+
+    defp require_line_ws(<<c, rest::binary>>) when c in [?\s, ?\t], do: skip_line_ws(rest)
+    defp require_line_ws(_), do: <<>>
+
+    defp skip_line_word(<<c, rest::binary>>) when c not in [?\s, ?\t, ?\r, ?\n],
+      do: {:ok, skip_line_word_rest(rest)}
+
+    defp skip_line_word(_), do: :error
+
+    defp skip_line_word_rest(<<c, rest::binary>>) when c not in [?\s, ?\t, ?\r, ?\n],
+      do: skip_line_word_rest(rest)
+
+    defp skip_line_word_rest(rest), do: rest
+
+    defp valid_version_tail?("\r\n"), do: true
+    defp valid_version_tail?("\n"), do: true
+    defp valid_version_tail?(<<>>), do: true
+
+    defp valid_version_tail?(<<c, rest::binary>>) when c in [?\s, ?\t],
+      do: valid_version_tail?(rest)
+
+    defp valid_version_tail?(_), do: false
+
+    defp request_line_version_error!(version, request_line) do
       case {version, request_line_words(request_line)} do
         {{1, 1}, [_method, _target, "HTTP/1.1"]} ->
           :"HTTP/1.1"
@@ -163,9 +507,6 @@ defmodule Bandit.HTTP1.Socket do
           request_error!("Request line does not have exactly three words (RFC9112§3)")
       end
     end
-
-    defp get_version!(other, _request_line),
-      do: request_error!("Invalid HTTP version: #{inspect(other)}")
 
     # The words of a request line, without its CRLF or (per RFC9112§2.2) bare LF line ending
     defp request_line_words(request_line) do
@@ -244,59 +585,53 @@ defmodule Bandit.HTTP1.Socket do
     # every line must end in CRLF instead, as the chunk-size and chunk-data lines must: a proxy
     # that ends trailer lines only at CRLF reads a different end of body than one that also ends
     # them at a bare LF, which lets a client smuggle a request (see GHSA-w5wc-g2hc-g7m2)
-    defp do_read_headers!(%@for{} = socket, line_ending \\ :lf) do
-      packet_size = Keyword.get(socket.opts.http_1, :max_header_length, 32_768)
-      max_header_count = Keyword.get(socket.opts.http_1, :max_header_count, 50)
-      do_read_headers!(socket, line_ending, packet_size, max_header_count, [], 0)
+    defp do_read_headers_raw!(ti_socket, buffer, http_1_opts, line_ending) do
+      decode_opts = [packet_size: opt(http_1_opts, :max_header_length, 32_768)]
+      max_header_count = opt(http_1_opts, :max_header_count, 50)
+      read_cfg = {ti_socket, line_ending, decode_opts, max_header_count}
+
+      {headers, {raw_cl, raw_te, conn_hdr}, rest} =
+        do_read_headers_loop!(read_cfg, buffer, [], 0, {:none, :none, nil})
+
+      {headers, raw_cl, raw_te, conn_hdr, rest}
     end
 
-    defp do_read_headers!(
-           socket,
-           line_ending,
-           packet_size,
-           max_header_count,
+    defp do_read_headers_loop!(
+           {ti_socket, line_ending, decode_opts, max_header_count} = read_cfg,
+           buffer,
            headers,
-           header_count
+           header_count,
+           specials
          ) do
-      case :erlang.decode_packet(:httph_bin, socket.buffer, packet_size: packet_size) do
+      case :erlang.decode_packet(:httph_bin, buffer, decode_opts) do
         {:more, _len} ->
-          chunk = read_available!(socket.socket, socket.socket.read_timeout)
-          socket = %{socket | buffer: socket.buffer <> chunk}
-
-          do_read_headers!(
-            socket,
-            line_ending,
-            packet_size,
-            max_header_count,
-            headers,
-            header_count
-          )
+          chunk = read_available!(ti_socket, ti_socket.read_timeout)
+          do_read_headers_loop!(read_cfg, buffer <> chunk, headers, header_count, specials)
 
         {:ok, {:http_header, _, header, _, value}, rest} ->
-          validate_line_ending!(line_ending, socket.buffer, rest)
+          if line_ending == :crlf, do: validate_line_ending!(:crlf, buffer, rest)
           value = trim_trailing_ows(value)
           validate_field_value!(value)
-          socket = %{socket | buffer: rest}
-          headers = [{header |> to_string() |> String.downcase(:ascii), value} | headers]
+          name = normalize_header_name(header)
           header_count = header_count + 1
 
-          if header_count <= max_header_count do
-            do_read_headers!(
-              socket,
-              line_ending,
-              packet_size,
-              max_header_count,
-              headers,
-              header_count
-            )
-          else
+          if header_count > max_header_count do
             request_error!("Too many headers", :request_header_fields_too_large)
           end
 
+          specials = track_special_header(name, value, specials)
+
+          do_read_headers_loop!(
+            read_cfg,
+            rest,
+            [{name, value} | headers],
+            header_count,
+            specials
+          )
+
         {:ok, :http_eoh, rest} ->
-          validate_line_ending!(line_ending, socket.buffer, rest)
-          socket = %{socket | read_state: :headers_read, buffer: rest}
-          {Enum.reverse(headers), socket}
+          if line_ending == :crlf, do: validate_line_ending!(:crlf, buffer, rest)
+          {:lists.reverse(headers), specials, rest}
 
         {:ok, {:http_error, reason}, _rest} ->
           request_error!("Header read HTTP error: #{inspect(reason)}")
@@ -309,9 +644,64 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    # decode_packet consumed the line from buffer, leaving rest
-    defp validate_line_ending!(:lf, _buffer, _rest), do: :ok
+    defp track_special_header("content-length", value, {:none, raw_te, conn_hdr}),
+      do: {{:one, value}, raw_te, conn_hdr}
 
+    defp track_special_header("content-length", _value, {_raw_cl, raw_te, conn_hdr}),
+      do: {:dup, raw_te, conn_hdr}
+
+    defp track_special_header("transfer-encoding", value, {raw_cl, :none, conn_hdr}),
+      do: {raw_cl, {:one, value}, conn_hdr}
+
+    defp track_special_header("transfer-encoding", _value, {raw_cl, _raw_te, conn_hdr}),
+      do: {raw_cl, :dup, conn_hdr}
+
+    defp track_special_header("connection", value, {raw_cl, raw_te, nil}),
+      do: {raw_cl, raw_te, value}
+
+    defp track_special_header(_name, _value, specials), do: specials
+
+    for atom <- @standard_header_atoms do
+      defp normalize_header_name(unquote(atom)),
+        do: unquote(atom |> Atom.to_string() |> String.downcase(:ascii))
+    end
+
+    for bin <- @common_header_binaries do
+      defp normalize_header_name(unquote(bin)),
+        do: unquote(String.downcase(bin, :ascii))
+    end
+
+    defp normalize_header_name(header) when is_binary(header),
+      do: String.downcase(header, :ascii)
+
+    defp normalize_header_name(header),
+      do: header |> Atom.to_string() |> String.downcase(:ascii)
+
+    defp resolve_content_length!(:none), do: nil
+
+    defp resolve_content_length!({:one, value}) do
+      case Bandit.Headers.parse_content_length(value) do
+        {:ok, content_length} -> content_length
+        {:error, reason} -> request_error!("Content length unknown error: #{inspect(reason)}")
+      end
+    end
+
+    defp resolve_content_length!(:dup) do
+      request_error!(
+        "Content length unknown error: #{inspect("invalid content-length header (RFC9112§6.3)")}"
+      )
+    end
+
+    defp resolve_transfer_encoding!(:none), do: nil
+    defp resolve_transfer_encoding!({:one, value}), do: String.downcase(value, :ascii)
+
+    defp resolve_transfer_encoding!(:dup) do
+      request_error!(
+        "Transfer encoding unknown error: #{inspect("multiple transfer-encoding headers (RFC9112§6.1, RFC9112§6.3)")}"
+      )
+    end
+
+    # decode_packet consumed the line from buffer, leaving rest
     defp validate_line_ending!(:crlf, buffer, rest) do
       line_length = byte_size(buffer) - byte_size(rest)
 
@@ -328,10 +718,13 @@ defmodule Bandit.HTTP1.Socket do
     # keeps any OWS after it, so remove that here. Nearly every value ends in a non-whitespace
     # byte, which makes this a single byte comparison; a value which does end in OWS is narrowed
     # with sub-binaries, so nothing is copied in either case
+    defp trim_trailing_ows(<<>>), do: <<>>
+
     defp trim_trailing_ows(value) do
       size = byte_size(value)
+      last = :binary.at(value, size - 1)
 
-      if size > 0 and :binary.at(value, size - 1) in [?\s, ?\t],
+      if last == ?\s or last == ?\t,
         do: trim_trailing_ows(binary_part(value, 0, size - 1)),
         else: value
     end
@@ -342,20 +735,6 @@ defmodule Bandit.HTTP1.Socket do
         :ok
       else
         request_error!("Field value contains invalid characters (RFC9110§5.5)")
-      end
-    end
-
-    defp get_content_length!(headers) do
-      case Bandit.Headers.get_content_length(headers) do
-        {:ok, content_length} -> content_length
-        {:error, reason} -> request_error!("Content length unknown error: #{inspect(reason)}")
-      end
-    end
-
-    defp get_transfer_encoding!(headers) do
-      case Bandit.Headers.get_transfer_encoding(headers) do
-        {:ok, transfer_encoding} -> safe_downcase(transfer_encoding)
-        {:error, reason} -> request_error!("Transfer encoding unknown error: #{inspect(reason)}")
       end
     end
 
@@ -389,22 +768,30 @@ defmodule Bandit.HTTP1.Socket do
           opts
         )
         when is_number(unread_content_length) do
+      bytes_to_return = min(unread_content_length, opt(opts, :length, 8_000_000))
+      read_size = opt(opts, :read_length, 1_000_000)
+      read_timeout = opt(opts, :read_timeout, 15_000)
+
       {body, buffer} =
-        do_read_content_length_data!(socket.socket, socket.buffer, unread_content_length, opts)
+        read_exactly!(socket.socket, socket.buffer, bytes_to_return, read_size, read_timeout)
 
-      remaining_unread_content_length = unread_content_length - IO.iodata_length(body)
-
-      socket = %{socket | buffer: buffer, unread_content_length: remaining_unread_content_length}
+      remaining_unread_content_length = unread_content_length - bytes_to_return
 
       if remaining_unread_content_length == 0 do
-        {:ok, body, %{socket | read_state: :read}}
+        {:ok, body, %{socket | buffer: buffer, unread_content_length: 0, read_state: :read}}
       else
-        {:more, body, socket}
+        {:more, body,
+         %{socket | buffer: buffer, unread_content_length: remaining_unread_content_length}}
       end
     end
 
     def read_data(%@for{read_state: :headers_read, body_encoding: "chunked"} = socket, opts) do
-      case do_read_chunked_data!(socket.socket, socket.buffer, <<>>, 0, socket.opts, opts) do
+      max_length = opt(opts, :length, 8_000_000)
+      read_size = opt(opts, :read_length, 1_000_000)
+      read_timeout = opt(opts, :read_timeout, 15_000)
+      chunk_cfg = {socket.socket, max_length, read_size, read_timeout, socket.opts}
+
+      case do_read_chunked_data!(chunk_cfg, socket.buffer, [], 0, 0) do
         {:ok, body, buffer} ->
           {:ok, body, %{socket | read_state: :read, buffer: buffer}}
 
@@ -420,119 +807,120 @@ defmodule Bandit.HTTP1.Socket do
 
     def read_data(%@for{} = socket, _opts), do: {:ok, <<>>, socket}
 
-    defp do_read_content_length_data!(socket, buffer, unread_content_length, opts) do
-      bytes_to_return = min(unread_content_length, Keyword.get(opts, :length, 8_000_000))
-      read_size = Keyword.get(opts, :read_length, 1_000_000)
-      read_timeout = Keyword.get(opts, :read_timeout, 15_000)
-      read_exactly!(socket, buffer, bytes_to_return, read_size, read_timeout)
-    end
+    defp opt([], _key, default), do: default
+    defp opt(opts, key, default), do: Keyword.get(opts, key, default)
 
-    # do_read_chunked_data! reads up to the configured length, reading multiple
-    # chunks to do so. It accumulates data in the 'body' binary, appending to it
-    # chunk by (possibly partial) chunk until either the end of the body is reached
-    # or the configured length is exceeded. Note that an exhausted read budget must
-    # be checked before attempting to read a chunk, since a zero-byte chunk read is
-    # otherwise indistinguishable from the terminal chunk.
-    #
-    # The body is a binary and not an iolist because the configured length limits the bytes
-    # in the body, not the number of chunks they arrive in. An iolist uses a list cell and a
-    # binary term for each chunk, so a body sent as one-byte chunks uses many times its own
-    # size in memory (GHSA-jwh3-j29h-qfmw). Appending to a binary uses memory in proportion to
-    # the bytes only
-    defp do_read_chunked_data!(socket, buffer, body, body_length, http_opts, opts) do
-      max_to_read = Keyword.get(opts, :length, 8_000_000) - body_length
+    # Batch up to 64 chunks in a proper reversed list before coalescing into a single binary.
+    # Single-chunk bodies are zero-copy, normal multi-chunk bodies pay one linear copy at the end,
+    # and adversarial 1-byte-chunk floods (GHSA-jwh3-j29h-qfmw) stay bounded to O(bytes) memory.
+    @max_chunk_batch 64
+
+    defp do_read_chunked_data!(
+           {_socket, max_length, _, _, _} = chunk_cfg,
+           buffer,
+           chunks_rev,
+           batch_count,
+           body_length
+         ) do
+      max_to_read = max_length - body_length
 
       if max_to_read <= 0 do
-        {:more, body, buffer}
+        {:more, finalize_chunks(chunks_rev), buffer}
       else
-        do_read_next_chunk!(socket, buffer, body, body_length, max_to_read, http_opts, opts)
+        do_read_next_chunk!(chunk_cfg, buffer, chunks_rev, batch_count, body_length, max_to_read)
       end
     end
 
-    defp do_read_next_chunk!(socket, buffer, body, body_length, max_to_read, http_opts, opts) do
-      case do_read_chunk!(socket, buffer, max_to_read, http_opts, opts) do
+    defp do_read_next_chunk!(chunk_cfg, buffer, chunks_rev, batch_count, body_length, max_to_read) do
+      case do_read_chunk!(chunk_cfg, buffer, max_to_read) do
         {:done, rest} ->
-          {:ok, body, rest}
+          {:ok, finalize_chunks(chunks_rev), rest}
 
-        {:chunk, chunk, rest} ->
-          length = IO.iodata_length(chunk)
-          # A chunk at least as large as the body so far is joined to it with one copy of both,
-          # which costs no more than appending, and avoids growing body several times over
-          body =
-            if length >= byte_size(body),
-              do: IO.iodata_to_binary([body | chunk]),
-              else: append_iodata(body, chunk)
+        {:chunk, chunk, length, rest} ->
+          chunks_rev = [chunk | chunks_rev]
+          batch_count = batch_count + 1
+
+          {chunks_rev, batch_count} =
+            if batch_count >= @max_chunk_batch do
+              {[IO.iodata_to_binary(:lists.reverse(chunks_rev))], 1}
+            else
+              {chunks_rev, batch_count}
+            end
 
           if length < max_to_read do
-            do_read_chunked_data!(socket, rest, body, body_length + length, http_opts, opts)
+            do_read_chunked_data!(chunk_cfg, rest, chunks_rev, batch_count, body_length + length)
           else
-            {:more, body, rest}
+            {:more, finalize_chunks(chunks_rev), rest}
           end
       end
     end
 
-    # Appends each binary in an (possibly improper) iolist to body, so that the data is copied
-    # once. IO.iodata_to_binary/1 followed by an append would copy it twice
-    @dialyzer {:no_improper_lists, append_iodata: 2}
-    defp append_iodata(body, data) when is_binary(data), do: <<body::binary, data::binary>>
-    defp append_iodata(body, []), do: body
-
-    defp append_iodata(body, [head | tail]),
-      do: body |> append_iodata(head) |> append_iodata(tail)
+    defp finalize_chunks([]), do: <<>>
+    defp finalize_chunks([bin]) when is_binary(bin), do: bin
+    defp finalize_chunks([single]), do: IO.iodata_to_binary(single)
+    defp finalize_chunks(chunks_rev), do: IO.iodata_to_binary(:lists.reverse(chunks_rev))
 
     # do_read_chunk will read a single chunk, including the header length and
     # trailing \r\n marker. In the case of chunks which are longer than max_to_read,
     # it will read max_to_read bytes and then push a fake chunk header onto the
     # buffer which subsequent calls will see as a regular chunk header.
-    @dialyzer {:no_improper_lists, do_read_chunk!: 5}
-    defp do_read_chunk!(socket, buffer, max_to_read, http_opts, opts) do
+    defp do_read_chunk!(
+           {socket, _max_len, read_size, read_timeout, http_opts},
+           buffer,
+           max_to_read
+         ) do
       # This is only called at the *start* of a chunk.  As such, the only well formed data here is
       # the start of a chunk (ie: a hex number followed by \r\n followed by data).
       # do_read_chunk_size! will raise an error if it is unable to find a valid chunk start within
       # the first @max_chunk_size_byte_count bytes
 
-      case do_read_chunk_size!(socket, buffer, opts) do
+      case do_read_chunk_size!(socket, buffer, read_timeout) do
         {0, rest} ->
           # The trailer section is part of the body, so it is read on the body's read_timeout like
           # the chunks before it, rather than on the socket's own (much longer) timeout, and within
           # the max_header_length and max_header_count configured for the server (http_opts) rather
           # than their defaults
-          socket = %{socket | read_timeout: Keyword.get(opts, :read_timeout, 15_000)}
+          socket = %{socket | read_timeout: read_timeout}
 
-          {trailers, fake_socket} =
-            do_read_headers!(%@for{socket: socket, buffer: rest, opts: http_opts}, :crlf)
+          {trailers, _cl, _te, _conn, rest} =
+            do_read_headers_raw!(socket, rest, http_opts.http_1, :crlf)
 
           if trailers != [],
             do: Logger.warning("Encountered trailers in chunked request; ignoring")
 
-          {:done, fake_socket.buffer}
+          {:done, rest}
 
         {chunk_size, rest} ->
           to_read = min(chunk_size, max_to_read)
-          read_size = Keyword.get(opts, :read_length, 1_000_000)
-          read_timeout = Keyword.get(opts, :read_timeout, 15_000)
-
           {to_return, rest} = read_exactly!(socket, rest, to_read, read_size, read_timeout)
 
           case chunk_size - to_read do
             0 ->
-              {newline, rest} = read_exactly!(socket, rest, 2, read_size, read_timeout)
-
-              if IO.iodata_to_binary(newline) != "\r\n",
-                do: request_error!("Malformed chunked encoding request body")
-
-              {:chunk, to_return, rest}
+              rest = consume_chunk_crlf!(socket, rest, read_size, read_timeout)
+              {:chunk, to_return, to_read, rest}
 
             remaining when remaining > 0 ->
               # Build a binary since we'll be passing it to read_chunk_size! which expects a binary
-              {:chunk, to_return, Integer.to_string(remaining, 16) <> "\r\n" <> rest}
+              {:chunk, to_return, to_read, Integer.to_string(remaining, 16) <> "\r\n" <> rest}
           end
       end
     end
 
+    defp consume_chunk_crlf!(_socket, <<"\r\n", after_crlf::binary>>, _read_size, _read_timeout),
+      do: after_crlf
+
+    defp consume_chunk_crlf!(socket, rest, read_size, read_timeout) do
+      {newline, after_crlf} = read_exactly!(socket, rest, 2, read_size, read_timeout)
+
+      if IO.iodata_to_binary(newline) != "\r\n",
+        do: request_error!("Malformed chunked encoding request body")
+
+      after_crlf
+    end
+
     # Reads the chunk header, taking care to only read up to @max_chunk_size_byte_count bytes to do so. Protects
     # against arbitrarily long chunk headers per RFC9112§7.1
-    defp do_read_chunk_size!(socket, buffer, opts)
+    defp do_read_chunk_size!(socket, buffer, read_timeout)
          when byte_size(buffer) < @max_chunk_size_byte_count do
       case :binary.match(buffer, "\r\n") do
         {chunk_size_size, 2} ->
@@ -541,12 +929,12 @@ defmodule Bandit.HTTP1.Socket do
         :nomatch ->
           # We don't yet have a valid chunk prefix. Keep reading until we do
           # Intentionally build a binary and not an iolist so we safely call ourselves again
-          more = read_available!(socket, Keyword.get(opts, :read_timeout, 15_000))
-          do_read_chunk_size!(socket, buffer <> more, opts)
+          more = read_available!(socket, read_timeout)
+          do_read_chunk_size!(socket, buffer <> more, read_timeout)
       end
     end
 
-    defp do_read_chunk_size!(_socket, buffer, _opts) do
+    defp do_read_chunk_size!(_socket, buffer, _read_timeout) do
       case :binary.match(buffer, "\r\n", [{:scope, {0, @max_chunk_size_byte_count}}]) do
         {chunk_size_size, 2} ->
           do_parse_chunk_size(buffer, chunk_size_size)
@@ -560,35 +948,40 @@ defmodule Bandit.HTTP1.Socket do
 
     defp do_parse_chunk_size(buffer, chunk_size_size) do
       <<chunk_size_line::binary-size(^chunk_size_size), "\r\n", rest::binary>> = buffer
-      {chunk_size, chunk_ext} = split_chunk_size_line(chunk_size_line, 0)
-      chunk_size = parse_chunk_size!(chunk_size)
+      {chunk_size, chunk_ext} = parse_chunk_size_line!(chunk_size_line)
 
       # Chunk extensions are ignored per RFC9112§7.1.1, but they must still match its grammar.
       # Without this check, a bare CR or LF in an extension is discarded as part of it. A
       # proxy which ends the size line at the bare LF then disagrees with us about where the
       # chunk data starts, and so where the body ends (GHSA-w5wc-g2hc-g7m2)
-      if not valid_chunk_ext?(chunk_ext),
+      if chunk_ext != <<>> and not valid_chunk_ext?(chunk_ext),
         do: request_error!("Invalid chunk extension (RFC9112§7.1.1)")
 
       {chunk_size, rest}
     end
 
-    # Splits a chunk size line into its leading run of hex digits and everything after them
-    defp split_chunk_size_line(line, count) do
-      case line do
-        <<_::binary-size(^count), digit, _::binary>>
-        when digit in ?0..?9 or digit in ?a..?f or digit in ?A..?F ->
-          split_chunk_size_line(line, count + 1)
+    # RFC9112§7.1 defines chunk-size as 1*HEXDIG; parse directly in a single pass
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?0..?9,
+      do: parse_hex_rest(rest, digit - ?0)
 
-        <<chunk_size::binary-size(^count), chunk_ext::binary>> ->
-          {chunk_size, chunk_ext}
-      end
-    end
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?a..?f,
+      do: parse_hex_rest(rest, digit - ?a + 10)
 
-    # RFC9112§7.1 defines chunk-size as 1*HEXDIG
-    @spec parse_chunk_size!(binary()) :: non_neg_integer()
-    defp parse_chunk_size!(<<>>), do: request_error!("Unable to parse chunk size")
-    defp parse_chunk_size!(chunk_size), do: String.to_integer(chunk_size, 16)
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?A..?F,
+      do: parse_hex_rest(rest, digit - ?A + 10)
+
+    defp parse_chunk_size_line!(_line), do: request_error!("Unable to parse chunk size")
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?0..?9,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?0)
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?a..?f,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?a + 10)
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?A..?F,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?A + 10)
+
+    defp parse_hex_rest(rest, acc), do: {acc, rest}
 
     # RFC9112§7.1.1:
     #
@@ -660,37 +1053,59 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    @dialyzer {:no_improper_lists, read_exactly!: 5}
     @compile {:inline, read_exactly!: 5}
     defp read_exactly!(socket, buffer, to_read, read_size, read_timeout) when to_read >= 0 do
-      case to_read - IO.iodata_length(buffer) do
-        bytes_still_to_read when bytes_still_to_read == 0 ->
-          # buffer is exactly the right size. Return it directly to save a binary conversion
+      buf_len = if is_binary(buffer), do: byte_size(buffer), else: IO.iodata_length(buffer)
 
+      cond do
+        buf_len == to_read ->
           {buffer, <<>>}
 
-        bytes_still_to_read when bytes_still_to_read < 0 ->
-          # We somehow have too much (likely because we were handed an oversized buffer to start)
-          # We need to binary-ize it in order to split it in size
-          <<to_return::binary-size(^to_read), rest::binary>> = IO.iodata_to_binary(buffer)
-
+        buf_len > to_read ->
+          bin = if is_binary(buffer), do: buffer, else: IO.iodata_to_binary(buffer)
+          <<to_return::binary-size(^to_read), rest::binary>> = bin
           {to_return, rest}
 
-        bytes_still_to_read when bytes_still_to_read > 0 ->
-          # We need to read from the wire to hit our required length. Limit ourselves to the
-          # prescribed read_size
-          actual_read_size = min(bytes_still_to_read, read_size)
+        true ->
+          rev_acc = if buf_len == 0, do: [], else: [buffer]
+          read_exactly_loop!(socket, rev_acc, buf_len, to_read, read_size, read_timeout)
+      end
+    end
 
-          case ThousandIsland.Socket.recv(socket, actual_read_size, read_timeout) do
-            {:ok, data} when byte_size(data) > 0 ->
-              read_exactly!(socket, [buffer | data], to_read, read_size, read_timeout)
+    defp read_exactly_loop!(socket, rev_acc, acc_len, to_read, read_size, read_timeout) do
+      bytes_still_to_read = to_read - acc_len
+      actual_read_size = min(bytes_still_to_read, read_size)
 
-            {:error, :timeout} ->
-              handle_timeout_with_disconnect_check!(socket)
+      case ThousandIsland.Socket.recv(socket, actual_read_size, read_timeout) do
+        {:ok, data} when byte_size(data) > 0 ->
+          data_len = byte_size(data)
 
-            {:error, reason} ->
-              socket_error!(reason)
+          cond do
+            data_len == bytes_still_to_read ->
+              body = if rev_acc == [], do: data, else: :lists.reverse([data | rev_acc])
+              {body, <<>>}
+
+            data_len > bytes_still_to_read ->
+              <<part::binary-size(^bytes_still_to_read), rest::binary>> = data
+              body = if rev_acc == [], do: part, else: :lists.reverse([part | rev_acc])
+              {body, rest}
+
+            true ->
+              read_exactly_loop!(
+                socket,
+                [data | rev_acc],
+                acc_len + data_len,
+                to_read,
+                read_size,
+                read_timeout
+              )
           end
+
+        {:error, :timeout} ->
+          handle_timeout_with_disconnect_check!(socket)
+
+        {:error, reason} ->
+          socket_error!(reason)
       end
     end
 
@@ -716,48 +1131,84 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    def send_headers(%@for{write_state: :unsent} = socket, status, headers, body_disposition) do
-      resp_line = "#{socket.version} #{status} #{Plug.Conn.Status.reason_phrase(status)}\r\n"
-
-      {headers, socket} = handle_keepalive(status, headers, socket)
+    # Fused fast path for `Bandit.Adapter.send_resp/4` on HTTP/1 `:raw` responses.
+    # Avoids two `Bandit.HTTPTransport` protocol dispatches and two intermediate
+    # `%Bandit.HTTP1.Socket{}` struct updates (`send_buffer` set + clear).
+    @doc false
+    def send_resp_raw(
+          %@for{write_state: :unsent} = socket,
+          status,
+          headers,
+          body,
+          close_connect?,
+          resp_conn
+        ) do
+      resp_line = resp_line(socket.version, status)
+      {headers, keepalive} = handle_keepalive_scanned(status, headers, socket, resp_conn)
       headers = remove_http_1_0_transfer_encoding(headers, socket)
+      send!(socket.socket, [resp_line, encode_headers(headers), body])
+      keepalive = if close_connect?, do: false, else: keepalive
+      %{socket | keepalive: keepalive, write_state: :sent}
+    end
 
-      has_content_length = Bandit.Headers.get_header(headers, "content-length") != nil
+    def send_headers(%@for{write_state: :unsent} = socket, status, headers, body_disposition) do
+      resp_line = resp_line(socket.version, status)
+
+      {headers, keepalive} = handle_keepalive(status, headers, socket)
+      headers = remove_http_1_0_transfer_encoding(headers, socket)
 
       case body_disposition do
         :raw ->
           # This is an optimization for the common case of sending a non-encoded body (or file),
           # and coalesces the header and body send calls into a single ThousandIsland.Socket.send/2
           # call. This makes a _substantial_ difference in practice
-          %{socket | write_state: :writing, send_buffer: [resp_line | encode_headers(headers)]}
+          %{
+            socket
+            | keepalive: keepalive,
+              write_state: :writing,
+              send_buffer: [resp_line | encode_headers(headers)]
+          }
 
-        :chunk_encoded when not has_content_length and socket.version == :"HTTP/1.0" ->
-          # HTTP/1.0 has no chunked transfer coding. Delimit the response body by closing the
-          # connection, even if the client requested a persistent connection.
-          headers =
-            [{"connection", "close"} | Enum.reject(headers, &(elem(&1, 0) == "connection"))]
+        :chunk_encoded ->
+          has_content_length = Bandit.Headers.get_header(headers, "content-length") != nil
 
-          send!(socket.socket, [resp_line | encode_headers(headers)])
-          %{socket | write_state: :chunk_streaming, keepalive: false}
+          cond do
+            not has_content_length and socket.version == :"HTTP/1.0" ->
+              # HTTP/1.0 has no chunked transfer coding. Delimit the response body by closing the
+              # connection, even if the client requested a persistent connection.
+              headers = [{"connection", "close"} | reject_connection_header(headers)]
 
-        :chunk_encoded when not has_content_length ->
-          headers = [{"transfer-encoding", "chunked"} | headers]
-          send!(socket.socket, [resp_line | encode_headers(headers)])
-          %{socket | write_state: :chunking}
+              send!(socket.socket, [resp_line | encode_headers(headers)])
+              %{socket | write_state: :chunk_streaming, keepalive: false}
 
-        :chunk_encoded when has_content_length ->
-          send!(socket.socket, [resp_line | encode_headers(headers)])
-          %{socket | write_state: :chunk_streaming}
+            not has_content_length ->
+              headers = [{"transfer-encoding", "chunked"} | headers]
+              send!(socket.socket, [resp_line | encode_headers(headers)])
+              %{socket | keepalive: keepalive, write_state: :chunking}
+
+            true ->
+              send!(socket.socket, [resp_line | encode_headers(headers)])
+              %{socket | keepalive: keepalive, write_state: :chunk_streaming}
+          end
 
         :no_body ->
           send!(socket.socket, [resp_line | encode_headers(headers)])
-          %{socket | write_state: :sent}
+          %{socket | keepalive: keepalive, write_state: :sent}
 
         :inform ->
           send!(socket.socket, [resp_line | encode_headers(headers)])
-          %{socket | write_state: :unsent}
+          %{socket | keepalive: keepalive, write_state: :unsent}
       end
     end
+
+    for code <- @standard_status_codes do
+      reason = Plug.Conn.Status.reason_phrase(code)
+      defp resp_line(:"HTTP/1.1", unquote(code)), do: unquote("HTTP/1.1 #{code} #{reason}\r\n")
+      defp resp_line(:"HTTP/1.0", unquote(code)), do: unquote("HTTP/1.0 #{code} #{reason}\r\n")
+    end
+
+    defp resp_line(version, status),
+      do: "#{version} #{status} #{Plug.Conn.Status.reason_phrase(status)}\r\n"
 
     # RFC9112§6.1 prohibits Transfer-Encoding in every response to an HTTP/1.0 request,
     # including a field supplied explicitly by the application.
@@ -768,54 +1219,77 @@ defmodule Bandit.HTTP1.Socket do
     defp remove_http_1_0_transfer_encoding(headers, _socket), do: headers
 
     defp handle_keepalive(status, headers, socket) do
-      response_connection_header = safe_downcase(Bandit.Headers.get_header(headers, "connection"))
+      handle_keepalive_scanned(
+        status,
+        headers,
+        socket,
+        Bandit.Headers.get_header(headers, "connection")
+      )
+    end
+
+    defp handle_keepalive_scanned(status, headers, socket, _resp_conn) when status in 100..199 do
+      {headers, socket.keepalive}
+    end
+
+    defp handle_keepalive_scanned(
+           _status,
+           headers,
+           %@for{close_after_response: true},
+           _resp_conn
+         ) do
+      headers = [{"connection", "close"} | reject_connection_header(headers)]
+      {headers, false}
+    end
+
+    defp handle_keepalive_scanned(_status, headers, socket, response_connection_header) do
+      req_conn = socket.request_connection_header
+
+      req_close? =
+        req_conn != nil and req_conn != "keep-alive" and
+          Bandit.Headers.token_list_member?(req_conn, "close")
+
+      resp_close? =
+        response_connection_header != nil and
+          Bandit.Headers.token_list_member?(response_connection_header, "close")
 
       # Per RFC9112§9.3
       cond do
-        status in 100..199 ->
-          {headers, socket}
-
-        socket.close_after_response ->
-          headers =
-            [{"connection", "close"} | Enum.reject(headers, &(elem(&1, 0) == "connection"))]
-
-          {headers, %{socket | keepalive: false}}
-
-        Bandit.Headers.token_list_member?(socket.request_connection_header, "close") ||
-            Bandit.Headers.token_list_member?(response_connection_header, "close") ->
+        req_close? or resp_close? ->
           # Per RFC9112§9.6, a party that intends to close the connection SHOULD send a
           # 'close' connection option in its final message. If the response hasn't already
           # declared this itself, do so now (this happens when the client, not the plug,
           # is the one that asked for the connection to close).
           headers =
-            if Bandit.Headers.token_list_member?(response_connection_header, "close") do
+            if resp_close? do
               headers
             else
-              [{"connection", "close"} | Enum.reject(headers, &(elem(&1, 0) == "connection"))]
+              [{"connection", "close"} | reject_connection_header(headers)]
             end
 
-          {headers, %{socket | keepalive: false}}
+          {headers, false}
 
         socket.version == :"HTTP/1.1" ->
-          {headers, %{socket | keepalive: true}}
+          {headers, true}
 
         socket.version == :"HTTP/1.0" &&
-            Bandit.Headers.token_list_member?(socket.request_connection_header, "keep-alive") ->
-          {[{"connection", "keep-alive"} | headers], %{socket | keepalive: true}}
+            Bandit.Headers.token_list_member?(req_conn, "keep-alive") ->
+          {[{"connection", "keep-alive"} | headers], true}
 
         true ->
-          {[{"connection", "close"} | headers], %{socket | keepalive: false}}
+          {[{"connection", "close"} | headers], false}
       end
     end
 
-    defp safe_downcase(str) when is_binary(str), do: String.downcase(str, :ascii)
-    defp safe_downcase(str), do: str
-
-    defp encode_headers(headers) do
-      headers
-      |> Enum.map(fn {k, v} -> [k, ": ", v, "\r\n"] end)
-      |> then(&[&1 | ["\r\n"]])
+    defp reject_connection_header(headers) do
+      if :lists.keymember("connection", 1, headers) do
+        Enum.reject(headers, &(elem(&1, 0) == "connection"))
+      else
+        headers
+      end
     end
+
+    defp encode_headers([]), do: ["\r\n"]
+    defp encode_headers([{k, v} | rest]), do: [k, ": ", v, "\r\n" | encode_headers(rest)]
 
     def send_data(%@for{write_state: :writing} = socket, data, end_request) do
       send!(socket.socket, [socket.send_buffer | data])
@@ -823,8 +1297,13 @@ defmodule Bandit.HTTP1.Socket do
       %{socket | write_state: write_state, send_buffer: []}
     end
 
+    def send_data(%@for{write_state: :chunking} = socket, "", true) do
+      send!(socket.socket, "0\r\n\r\n")
+      %{socket | write_state: :sent}
+    end
+
     def send_data(%@for{write_state: :chunking} = socket, data, end_request) do
-      byte_size = data |> IO.iodata_length()
+      byte_size = if is_binary(data), do: byte_size(data), else: IO.iodata_length(data)
       send!(socket.socket, [Integer.to_string(byte_size, 16), "\r\n", data, "\r\n"])
       write_state = if end_request, do: :sent, else: :chunking
       %{socket | write_state: write_state}
@@ -836,16 +1315,92 @@ defmodule Bandit.HTTP1.Socket do
       %{socket | write_state: write_state}
     end
 
-    def sendfile(%@for{write_state: :writing} = socket, path, offset, length) do
-      send!(socket.socket, socket.send_buffer)
+    # Coalesce headers + body into a single write for small clear-TCP files (<= 32KB) and all
+    # TLS files (where kernel sendfile(2) is unavailable and SSL already reads in Erlang).
+    @small_sendfile_threshold 32_768
+    @ssl_sendfile_chunk_size 1_048_576
 
-      case ThousandIsland.Socket.sendfile(socket.socket, path, offset, length) do
-        {:ok, _bytes_written} -> %{socket | write_state: :sent}
-        {:error, reason} -> socket_error!(reason)
+    def sendfile(%@for{write_state: :writing} = socket, _path, _offset, 0) do
+      send!(socket.socket, socket.send_buffer)
+      %{socket | write_state: :sent, send_buffer: []}
+    end
+
+    def sendfile(%@for{write_state: :writing} = socket, path, offset, length) do
+      cond do
+        ThousandIsland.Socket.secure?(socket.socket) ->
+          sendfile_coalesced!(socket, path, offset, length, @ssl_sendfile_chunk_size)
+
+        length <= @small_sendfile_threshold ->
+          sendfile_coalesced!(socket, path, offset, length, length)
+
+        true ->
+          send!(socket.socket, socket.send_buffer)
+
+          case ThousandIsland.Socket.sendfile(socket.socket, path, offset, length) do
+            {:ok, _bytes_written} -> %{socket | write_state: :sent, send_buffer: []}
+            {:error, reason} -> socket_error!(reason)
+          end
       end
     end
 
-    @spec send!(ThousandIsland.Socket.t(), iolist()) :: :ok | no_return()
+    defp sendfile_coalesced!(socket, path, offset, length, chunk_size) do
+      case :file.open(path, [:read, :raw, :binary]) do
+        {:ok, fd} ->
+          try do
+            read_size = min(length, chunk_size)
+
+            case :file.pread(fd, offset, read_size) do
+              {:ok, data} ->
+                send!(socket.socket, [socket.send_buffer | data])
+                now_sent = byte_size(data)
+
+                if now_sent < length do
+                  sendfile_rest!(
+                    socket.socket,
+                    fd,
+                    offset + now_sent,
+                    length - now_sent,
+                    chunk_size
+                  )
+                end
+
+                %{socket | write_state: :sent, send_buffer: []}
+
+              :eof ->
+                send!(socket.socket, socket.send_buffer)
+                %{socket | write_state: :sent, send_buffer: []}
+
+              {:error, reason} ->
+                socket_error!(reason)
+            end
+          after
+            :file.close(fd)
+          end
+
+        {:error, reason} ->
+          socket_error!(reason)
+      end
+    end
+
+    defp sendfile_rest!(_ti_socket, _fd, _offset, remaining, _chunk_size) when remaining <= 0,
+      do: :ok
+
+    defp sendfile_rest!(ti_socket, fd, offset, remaining, chunk_size) do
+      case :file.pread(fd, offset, min(remaining, chunk_size)) do
+        {:ok, data} ->
+          send!(ti_socket, data)
+          now_sent = byte_size(data)
+          sendfile_rest!(ti_socket, fd, offset + now_sent, remaining - now_sent, chunk_size)
+
+        :eof ->
+          :ok
+
+        {:error, reason} ->
+          socket_error!(reason)
+      end
+    end
+
+    @spec send!(ThousandIsland.Socket.t(), iodata()) :: :ok | no_return()
     defp send!(socket, payload) do
       case ThousandIsland.Socket.send(socket, payload) do
         :ok ->
