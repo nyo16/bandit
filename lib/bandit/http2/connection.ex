@@ -46,8 +46,8 @@ defmodule Bandit.HTTP2.Connection do
   defstruct local_settings: %Bandit.HTTP2.Settings{},
             remote_settings: %Bandit.HTTP2.Settings{},
             fragment_frame: nil,
-            send_hpack_state: HPAX.new(4096),
-            recv_hpack_state: HPAX.new(4096),
+            send_hpack_state: HPAX.new(4_096),
+            recv_hpack_state: HPAX.new(4_096),
             send_window_size: 65_535,
             recv_window_size: 65_535,
             stream_recv_windows: %{},
@@ -62,6 +62,11 @@ defmodule Bandit.HTTP2.Connection do
             telemetry_span: nil,
             plug: nil,
             opts: %{},
+            stream_opts: %{},
+            max_header_block_size: 50_000,
+            max_requests: 0,
+            sendfile_chunk_size: 1_048_576,
+            max_reset_stream_rate: {500, 10_000},
             reset_stream_timestamps: [],
             settings_timestamps: []
 
@@ -77,7 +82,9 @@ defmodule Bandit.HTTP2.Connection do
           stream_recv_windows: %{Bandit.HTTP2.Stream.stream_id() => integer() | :reset},
           streams: Bandit.HTTP2.StreamCollection.t(),
           pending_sends:
-            :queue.queue({Bandit.HTTP2.Stream.stream_id(), iodata(), boolean(), fun(), integer()}),
+            :queue.queue(
+              {Bandit.HTTP2.Stream.stream_id(), iodata(), boolean(), GenServer.from(), integer()}
+            ),
           pending_sends_expire_at: integer() | :infinity,
           stream_queued_messages: %{Bandit.HTTP2.Stream.stream_id() => non_neg_integer()},
           stream_data_buffers: %{
@@ -87,26 +94,44 @@ defmodule Bandit.HTTP2.Connection do
           },
           remote_ended_streams: %{Bandit.HTTP2.Stream.stream_id() => true},
           conn_data: Bandit.Pipeline.conn_data(),
-          telemetry_span: ThousandIsland.Telemetry.t(),
+          telemetry_span: %{telemetry_span_context: reference()},
           plug: Bandit.Pipeline.plug_def(),
           opts: %{
             required(:http) => Bandit.http_options(),
             required(:http_2) => Bandit.http_2_options()
           },
+          stream_opts: %{
+            required(:http) => Bandit.http_options(),
+            required(:websocket) => Bandit.websocket_options()
+          },
+          max_header_block_size: pos_integer(),
+          max_requests: non_neg_integer(),
+          sendfile_chunk_size: pos_integer(),
+          max_reset_stream_rate: {pos_integer(), pos_integer()} | nil,
           reset_stream_timestamps: [integer()],
           settings_timestamps: [integer()]
         }
 
   @spec init(ThousandIsland.Socket.t(), Bandit.Pipeline.plug_def(), map()) :: t()
   def init(socket, plug, opts) do
+    http_2_opts = opts.http_2
+    span = ThousandIsland.Socket.telemetry_span(socket)
+
     connection = %__MODULE__{
       local_settings:
-        struct!(Bandit.HTTP2.Settings, Keyword.get(opts.http_2, :default_local_settings, [])),
+        struct!(Bandit.HTTP2.Settings, Keyword.get(http_2_opts, :default_local_settings, [])),
       pending_sends: :queue.new(),
       conn_data: Bandit.SocketHelpers.conn_data(socket),
-      telemetry_span: ThousandIsland.Socket.telemetry_span(socket),
+      # Copy only the span context reference into spawned stream processes instead of the full
+      # ThousandIsland.Telemetry struct (~80 words per stream).
+      telemetry_span: %{telemetry_span_context: span.telemetry_span_context},
       plug: plug,
-      opts: opts
+      opts: opts,
+      stream_opts: %{http: opts.http, websocket: Map.get(opts, :websocket, [])},
+      max_header_block_size: Keyword.get(http_2_opts, :max_header_block_size, 50_000),
+      max_requests: Keyword.get(http_2_opts, :max_requests, 0),
+      sendfile_chunk_size: Keyword.get(http_2_opts, :sendfile_chunk_size, 1_048_576),
+      max_reset_stream_rate: Keyword.get(http_2_opts, :max_reset_stream_rate, {500, 10_000})
     }
 
     # Send SETTINGS frame per RFC9113§3.4
@@ -232,10 +257,10 @@ defmodule Bandit.HTTP2.Connection do
 
     case HPAX.decode(frame.fragment, connection.recv_hpack_state) do
       {:ok, headers, recv_hpack_state} ->
-        # We need to preserve HPAX's internal state even if we reject this stream's header list
+        # We need to preserve HPACK's internal state even if we reject this stream's header list
         connection = %{connection | recv_hpack_state: recv_hpack_state}
 
-        deliver_headers(connection, frame, headers, socket)
+        deliver_headers(connection, frame, headers, header_list_size(headers), socket)
 
       _ ->
         connection_error!("Header decode error", Bandit.HTTP2.Errors.compression_error())
@@ -254,11 +279,13 @@ defmodule Bandit.HTTP2.Connection do
   def handle_frame(%Bandit.HTTP2.Frame.Data{} = frame, socket, connection) do
     # Padding counts toward flow control just as data does (RFC9113§6.1)
     size = byte_size(frame.data) + frame.padding
+    stream_ref = Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id)
 
-    if Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id) == :invalid,
-      do: connection_error!("Received invalid stream identifier")
-
-    check_not_idle!(connection, frame.stream_id, "DATA")
+    case stream_ref do
+      :invalid -> connection_error!("Received invalid stream identifier")
+      :new -> connection_error!("Received DATA in idle state")
+      _ -> :ok
+    end
 
     # The connection window is debited by every DATA frame, whether or not its stream accepts it
     # (RFC9113§6.9.1). A peer which overruns it has broken flow control (RFC9113§6.9)
@@ -277,12 +304,14 @@ defmodule Bandit.HTTP2.Connection do
       )
 
     if window_increment > 0 do
-      %Bandit.HTTP2.Frame.WindowUpdate{stream_id: 0, size_increment: window_increment}
-      |> send_frame(socket, connection)
+      ThousandIsland.Socket.send(
+        socket,
+        <<4::24, 0x8::8, 0::8, 0::32, 0::1, window_increment::31>>
+      )
     end
 
     connection = %{connection | recv_window_size: recv_window_size}
-    deliver_data(connection, frame, size, socket)
+    deliver_data(connection, frame, size, stream_ref, socket)
   end
 
   def handle_frame(%Bandit.HTTP2.Frame.Priority{}, _socket, connection), do: connection
@@ -322,43 +351,39 @@ defmodule Bandit.HTTP2.Connection do
   # Delivers DATA to its stream, enforcing the stream's receive window. A stream only regains
   # window once it has consumed data (see `send_recv_window_update/4`), so this bounds the data
   # which can queue up unread in the stream's mailbox, even while the stream is blocked sending
-  defp deliver_data(connection, frame, size, socket) do
-    case Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id) do
-      pid when is_pid(pid) ->
-        # A stream with no entry has not yet received any data
-        window =
-          Map.get(
-            connection.stream_recv_windows,
-            frame.stream_id,
-            connection.local_settings.initial_window_size
-          )
+  defp deliver_data(connection, frame, size, pid, socket) when is_pid(pid) do
+    # A stream with no entry has not yet received any data
+    window =
+      Map.get(
+        connection.stream_recv_windows,
+        frame.stream_id,
+        connection.local_settings.initial_window_size
+      )
 
-        cond do
-          # Already reset for overrunning its window; discard anything which was in flight
-          window == :reset ->
-            connection
-
-          remote_ended?(connection, frame.stream_id) ->
-            close_ended_stream(connection, frame.stream_id, pid, socket)
-
-          size > window ->
-            overrun_stream_recv_window(connection, frame.stream_id, pid, socket)
-
-          # A frame with no data, no padding and no END_STREAM has nothing to tell the stream
-          size == 0 and not frame.end_stream ->
-            connection
-
-          true ->
-            connection
-            |> put_stream_recv_window(frame.stream_id, window - size)
-            |> put_remote_ended(frame)
-            |> queue_data(frame, pid, socket)
-        end
-
-      _closed ->
+    cond do
+      # Already reset for overrunning its window; discard anything which was in flight
+      window == :reset ->
         connection
+
+      remote_ended?(connection, frame.stream_id) ->
+        close_ended_stream(connection, frame.stream_id, pid, socket)
+
+      size > window ->
+        overrun_stream_recv_window(connection, frame.stream_id, pid, socket)
+
+      # A frame with no data, no padding and no END_STREAM has nothing to tell the stream
+      size == 0 and not frame.end_stream ->
+        connection
+
+      true ->
+        connection
+        |> put_stream_recv_window(frame.stream_id, window - size)
+        |> put_remote_ended_pid(frame, pid)
+        |> queue_data(frame, pid, socket)
     end
   end
+
+  defp deliver_data(connection, _frame, _size, _closed, _socket), do: connection
 
   defp overrun_stream_recv_window(connection, stream_id, pid, socket),
     do: reset_stream(connection, stream_id, pid, Bandit.HTTP2.Errors.flow_control_error(), socket)
@@ -385,19 +410,14 @@ defmodule Bandit.HTTP2.Connection do
   defp remote_ended?(connection, stream_id),
     do: Map.has_key?(connection.remote_ended_streams, stream_id)
 
-  defp put_remote_ended(connection, %{end_stream: true, stream_id: stream_id}) do
-    # Only track live streams, since stream_terminated/2 removes the entry
-    if is_pid(Bandit.HTTP2.StreamCollection.get_pid(connection.streams, stream_id)) do
-      %{
-        connection
-        | remote_ended_streams: Map.put(connection.remote_ended_streams, stream_id, true)
-      }
-    else
+  defp put_remote_ended_pid(connection, %{end_stream: true, stream_id: stream_id}, _pid) do
+    %{
       connection
-    end
+      | remote_ended_streams: Map.put(connection.remote_ended_streams, stream_id, true)
+    }
   end
 
-  defp put_remote_ended(connection, _frame), do: connection
+  defp put_remote_ended_pid(connection, _frame, _pid), do: connection
 
   defp close_ended_stream(connection, stream_id, pid, socket),
     do: reset_stream(connection, stream_id, pid, Bandit.HTTP2.Errors.stream_closed(), socket)
@@ -491,8 +511,10 @@ defmodule Bandit.HTTP2.Connection do
   # A stream error raised while opening the stream must not discard the HPACK state we have just
   # advanced by decoding this header block; if it did, our decoder would no longer match the
   # peer's encoder for the rest of the connection
-  defp deliver_headers(connection, frame, headers, socket) do
-    case Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id) do
+  defp deliver_headers(connection, frame, headers, headers_size, socket) do
+    stream_ref = Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id)
+
+    case stream_ref do
       :invalid ->
         connection_error!("Received invalid stream identifier")
 
@@ -505,7 +527,7 @@ defmodule Bandit.HTTP2.Connection do
 
       _stream ->
         # Erlang term ordering does the right thing with :infinity here
-        if header_list_size(headers) > connection.local_settings.max_header_list_size do
+        if headers_size > connection.local_settings.max_header_list_size do
           stream_error!(
             "Decoded header list exceeds max_header_list_size (RFC9113§6.5.2)",
             frame.stream_id,
@@ -514,27 +536,39 @@ defmodule Bandit.HTTP2.Connection do
         end
     end
 
-    case Map.fetch(connection.stream_data_buffers, frame.stream_id) do
-      _ when is_map_key(connection.remote_ended_streams, frame.stream_id) ->
-        pid = Bandit.HTTP2.StreamCollection.get_pid(connection.streams, frame.stream_id)
-        close_ended_stream(connection, frame.stream_id, pid, socket)
+    cond do
+      stream_ref == :new ->
+        open_stream_with_headers(connection, frame.stream_id, headers, frame.end_stream)
 
-      # Trailers must reach the stream after the DATA we have buffered for it
-      {:ok, {data, padding, nil}} ->
-        buffer = {data, padding, {:headers, headers, frame.end_stream}}
-        connection |> put_data_buffer(frame.stream_id, buffer) |> put_remote_ended(frame)
-
-      {:ok, _ended} ->
+      stream_ref == :closed ->
         connection
 
-      :error ->
+      is_map_key(connection.remote_ended_streams, frame.stream_id) ->
+        close_ended_stream(connection, frame.stream_id, stream_ref, socket)
+
+      map_size(connection.stream_data_buffers) > 0 and
+          is_map_key(connection.stream_data_buffers, frame.stream_id) ->
+        case Map.fetch!(connection.stream_data_buffers, frame.stream_id) do
+          {data, padding, nil} ->
+            buffer = {data, padding, {:headers, headers, frame.end_stream}}
+
+            connection
+            |> put_data_buffer(frame.stream_id, buffer)
+            |> put_remote_ended_pid(frame, stream_ref)
+
+          _ended ->
+            connection
+        end
+
+      true ->
         connection
-        |> with_stream(
+        |> deliver_to_stream(
           frame.stream_id,
+          stream_ref,
           &Bandit.HTTP2.Stream.deliver_headers(&1, headers, frame.end_stream),
           socket
         )
-        |> put_remote_ended(frame)
+        |> put_remote_ended_pid(frame, stream_ref)
     end
   rescue
     error in Bandit.HTTP2.Errors.StreamError ->
@@ -605,6 +639,41 @@ defmodule Bandit.HTTP2.Connection do
     end
   end
 
+  defp open_stream_with_headers(connection, stream_id, headers, end_stream) do
+    new_stream!(connection, stream_id)
+
+    stream =
+      Bandit.HTTP2.Stream.init(
+        self(),
+        stream_id,
+        connection.remote_settings.initial_window_size,
+        connection.local_settings.initial_window_size,
+        connection.sendfile_chunk_size,
+        {headers, end_stream}
+      )
+
+    {:ok, pid} =
+      Bandit.HTTP2.StreamProcess.start_link(
+        stream,
+        connection.plug,
+        connection.telemetry_span,
+        connection.conn_data,
+        connection.stream_opts
+      )
+
+    streams = Bandit.HTTP2.StreamCollection.insert(connection.streams, stream_id, pid)
+
+    if end_stream do
+      %{
+        connection
+        | streams: streams,
+          remote_ended_streams: Map.put(connection.remote_ended_streams, stream_id, true)
+      }
+    else
+      %{connection | streams: streams}
+    end
+  end
+
   defp with_stream(connection, stream_id, fun, socket) do
     case Bandit.HTTP2.StreamCollection.get_pid(connection.streams, stream_id) do
       pid when is_pid(pid) ->
@@ -616,32 +685,26 @@ defmodule Bandit.HTTP2.Connection do
       :new ->
         new_stream!(connection, stream_id)
 
-        sendfile_chunk_size =
-          Keyword.get(connection.opts.http_2, :sendfile_chunk_size, 1_048_576)
-
         stream =
           Bandit.HTTP2.Stream.init(
             self(),
             stream_id,
             connection.remote_settings.initial_window_size,
             connection.local_settings.initial_window_size,
-            sendfile_chunk_size
+            connection.sendfile_chunk_size
           )
 
-        case Bandit.HTTP2.StreamProcess.start_link(
-               stream,
-               connection.plug,
-               connection.telemetry_span,
-               connection.conn_data,
-               connection.opts
-             ) do
-          {:ok, pid} ->
-            streams = Bandit.HTTP2.StreamCollection.insert(connection.streams, stream_id, pid)
-            with_stream(%{connection | streams: streams}, stream_id, fun, socket)
+        {:ok, pid} =
+          Bandit.HTTP2.StreamProcess.start_link(
+            stream,
+            connection.plug,
+            connection.telemetry_span,
+            connection.conn_data,
+            connection.stream_opts
+          )
 
-          _ ->
-            raise "Unable to start stream process"
-        end
+        streams = Bandit.HTTP2.StreamCollection.insert(connection.streams, stream_id, pid)
+        deliver_to_stream(%{connection | streams: streams}, stream_id, pid, fun, socket)
 
       :invalid ->
         connection_error!("Received invalid stream identifier")
@@ -649,7 +712,7 @@ defmodule Bandit.HTTP2.Connection do
   end
 
   defp new_stream!(connection, stream_id) do
-    max_requests = Keyword.get(connection.opts.http_2, :max_requests, 0)
+    max_requests = connection.max_requests
 
     if max_requests != 0 and
          max_requests <= Bandit.HTTP2.StreamCollection.stream_count(connection.streams) do
@@ -668,20 +731,13 @@ defmodule Bandit.HTTP2.Connection do
   end
 
   defp check_oversize_fragment!(fragment, connection) do
-    if byte_size(fragment) > Keyword.get(connection.opts.http_2, :max_header_block_size, 50_000),
+    if byte_size(fragment) > connection.max_header_block_size,
       do: connection_error!("Received overlong headers")
-  end
-
-  # Header list size per RFC9113§6.5.2
-  defp header_list_size(headers) do
-    Enum.reduce(headers, 0, fn {name, value}, acc ->
-      acc + byte_size(name) + byte_size(value) + 32
-    end)
   end
 
   @spec check_reset_stream_rate_limit!(t()) :: t()
   defp check_reset_stream_rate_limit!(connection) do
-    case Keyword.get(connection.opts.http_2, :max_reset_stream_rate, {500, 10_000}) do
+    case connection.max_reset_stream_rate do
       nil ->
         connection
 
@@ -734,27 +790,29 @@ defmodule Bandit.HTTP2.Connection do
 
   # Shared logic to send any pending frames upon adjustment of our send window. Sends go in the
   # order they were queued, and we stop once the window is used up, so that a small window
-  # increment costs work only for the sends it can actually progress
+  defp header_list_size(headers) do
+    Enum.reduce(headers, 0, fn {name, value}, acc ->
+      acc + byte_size(name) + byte_size(value) + 32
+    end)
+  end
+
   defp do_pending_sends(socket, connection) do
     if connection.send_window_size > 0 do
       case :queue.out(connection.pending_sends) do
-        {{:value, pending_send}, pending_sends} ->
-          {stream_id, rest, end_stream, on_unblock, expires_at} = pending_send
+        {{:value, {stream_id, rest, end_stream, from, expires_at}}, pending_sends} ->
           connection = %{connection | pending_sends: pending_sends}
 
-          connection =
-            do_send_data(
-              stream_id,
-              [],
-              rest,
-              end_stream,
-              on_unblock,
-              expires_at,
-              socket,
-              connection
-            )
+          {status, connection} =
+            do_send_data(stream_id, [], rest, end_stream, from, expires_at, socket, connection)
 
-          do_pending_sends(socket, connection)
+          case status do
+            :ok ->
+              GenServer.reply(from, :ok)
+              do_pending_sends(socket, connection)
+
+            :pending ->
+              connection
+          end
 
         {:empty, _} ->
           connection
@@ -768,21 +826,25 @@ defmodule Bandit.HTTP2.Connection do
   # `reply` instead of leaving it to be written later against a stream that may no longer exist.
   @spec purge_pending_send(t(), Bandit.HTTP2.Stream.stream_id(), term()) :: t()
   defp purge_pending_send(connection, stream_id, reply) do
-    {purged, pending_sends} =
-      connection.pending_sends
-      |> :queue.to_list()
-      |> Enum.split_with(&(elem(&1, 0) == stream_id))
+    if :queue.is_empty(connection.pending_sends) do
+      connection
+    else
+      {purged, pending_sends} =
+        connection.pending_sends
+        |> :queue.to_list()
+        |> Enum.split_with(&(elem(&1, 0) == stream_id))
 
-    case purged do
-      [] ->
-        connection
+      case purged do
+        [] ->
+          connection
 
-      purged ->
-        Enum.each(purged, fn {_stream_id, _rest, _end_stream, on_unblock, _expires_at} ->
-          on_unblock.(reply)
-        end)
+        purged ->
+          Enum.each(purged, fn {_stream_id, _rest, _end_stream, from, _expires_at} ->
+            GenServer.reply(from, reply)
+          end)
 
-        %{connection | pending_sends: :queue.from_list(pending_sends)}
+          %{connection | pending_sends: :queue.from_list(pending_sends)}
+      end
     end
   end
 
@@ -794,6 +856,9 @@ defmodule Bandit.HTTP2.Connection do
   # `pending_sends_expire_at` is never later than the earliest deadline in pending_sends (deadlines
   # only ever move later), so we need only scan the queue once it has passed
   @spec expire_pending_sends(t()) :: t()
+  def expire_pending_sends(%__MODULE__{pending_sends_expire_at: :infinity} = connection),
+    do: connection
+
   def expire_pending_sends(connection) do
     now = :erlang.monotonic_time(:millisecond)
 
@@ -803,8 +868,8 @@ defmodule Bandit.HTTP2.Connection do
         |> :queue.to_list()
         |> Enum.split_with(fn {_, _, _, _, expires_at} -> expires_at <= now end)
 
-      Enum.each(expired, fn {_stream_id, _rest, _end_stream, on_unblock, _expires_at} ->
-        on_unblock.({:error, :timeout})
+      Enum.each(expired, fn {_stream_id, _rest, _end_stream, from, _expires_at} ->
+        GenServer.reply(from, {:error, :timeout})
       end)
 
       expire_at =
@@ -828,15 +893,17 @@ defmodule Bandit.HTTP2.Connection do
 
   @spec send_headers(
           Bandit.HTTP2.Stream.stream_id(),
-          Plug.Conn.headers(),
+          list(),
           boolean(),
           ThousandIsland.Socket.t(),
           t()
         ) :: t()
   def send_headers(stream_id, headers, end_stream, socket, connection) do
-    {headers_iodata, connection} = encode_headers(stream_id, headers, end_stream, connection)
+    {headers_iodata, send_hpack_state} =
+      encode_headers(stream_id, headers, end_stream, connection)
+
     ThousandIsland.Socket.send(socket, headers_iodata)
-    connection
+    %{connection | send_hpack_state: send_hpack_state}
   end
 
   # Sends `data` for a stream, optionally coalescing a leading HEADERS frame (when `headers` is
@@ -844,41 +911,59 @@ defmodule Bandit.HTTP2.Connection do
   # connection send window, with any remainder queued in pending_sends.
   @spec send_data(
           Bandit.HTTP2.Stream.stream_id(),
-          Plug.Conn.headers(),
+          list(),
           iodata(),
           boolean(),
-          fun(),
+          GenServer.from(),
           ThousandIsland.Socket.t(),
           t()
-        ) :: t()
-  def send_data(stream_id, headers, data, end_stream, on_unblock, socket, connection),
-    do: do_send_data(stream_id, headers, data, end_stream, on_unblock, nil, socket, connection)
+        ) :: {:ok | :pending, t()}
+  def send_data(stream_id, headers, data, end_stream, from, socket, connection) do
+    do_send_data(stream_id, headers, data, end_stream, from, nil, socket, connection)
+  end
 
-  # `expires_at` is the deadline of a send which has already been queued, or nil for a new send
-  defp do_send_data(
-         stream_id,
-         headers,
-         data,
-         end_stream,
-         on_unblock,
-         expires_at,
-         socket,
-         connection
-       ) do
-    {prefix_iodata, connection} =
+  defp do_send_data(stream_id, headers, data, end_stream, from, expires_at, socket, connection) do
+    {prefix_iodata, send_hpack_state} =
       if headers == [],
-        do: {[], connection},
+        do: {[], connection.send_hpack_state},
         else: encode_headers(stream_id, headers, false, connection)
 
-    {data_iodata, rest, bytes_sent, connection} =
-      split_window(stream_id, data, end_stream, connection)
+    {data_iodata, rest, bytes_sent} = split_window(stream_id, data, end_stream, connection)
 
-    if !Bandit.SocketHelpers.iodata_empty?(prefix_iodata) ||
-         !Bandit.SocketHelpers.iodata_empty?(data_iodata) do
-      ThousandIsland.Socket.send(socket, [prefix_iodata, data_iodata])
+    connection =
+      cond do
+        headers != [] and bytes_sent > 0 ->
+          %{
+            connection
+            | send_hpack_state: send_hpack_state,
+              send_window_size: connection.send_window_size - bytes_sent
+          }
+
+        headers != [] ->
+          %{connection | send_hpack_state: send_hpack_state}
+
+        bytes_sent > 0 ->
+          %{connection | send_window_size: connection.send_window_size - bytes_sent}
+
+        true ->
+          connection
+      end
+
+    cond do
+      prefix_iodata != [] and data_iodata != [] ->
+        ThousandIsland.Socket.send(socket, [prefix_iodata | data_iodata])
+
+      prefix_iodata != [] ->
+        ThousandIsland.Socket.send(socket, prefix_iodata)
+
+      data_iodata != [] ->
+        ThousandIsland.Socket.send(socket, data_iodata)
+
+      true ->
+        :ok
     end
 
-    finish_data(stream_id, rest, end_stream, on_unblock, expires_at, bytes_sent, connection)
+    finish_data(stream_id, rest, end_stream, from, expires_at, bytes_sent, connection)
   end
 
   # Response headers whose value is rarely the same from one response to the next. Adding every
@@ -890,56 +975,55 @@ defmodule Bandit.HTTP2.Connection do
   @unindexed_headers ~w[age content-length etag location set-cookie x-request-id]
 
   defp encode_headers(stream_id, headers, end_stream, connection) do
-    enc_headers =
-      Enum.map(headers, fn
-        {key, value} when key in @unindexed_headers -> {:store_name, key, value}
-        {key, value} -> {:store, key, value}
-      end)
-
-    {block, send_hpack_state} = HPAX.encode(enc_headers, connection.send_hpack_state)
+    {block, send_hpack_state} =
+      HPAX.encode(tag_headers(headers), connection.send_hpack_state)
 
     iodata =
-      serialize_frame(
-        %Bandit.HTTP2.Frame.Headers{
-          stream_id: stream_id,
-          end_stream: end_stream,
-          fragment: block
-        },
-        connection
+      Bandit.HTTP2.Frame.serialize_headers(
+        stream_id,
+        end_stream,
+        block,
+        connection.remote_settings.max_frame_size
       )
 
-    {iodata, %{connection | send_hpack_state: send_hpack_state}}
+    {iodata, send_hpack_state}
   end
+
+  # StreamProcess pre-tags response headers in parallel; pass pre-tagged lists through in O(1).
+  defp tag_headers([{tag, _key, _value} | _] = tagged) when is_atom(tag), do: tagged
+  defp tag_headers([]), do: []
+
+  defp tag_headers([{key, value} | rest]) when key in @unindexed_headers,
+    do: [{:store_name, key, value} | tag_headers(rest)]
+
+  defp tag_headers([{key, value} | rest]),
+    do: [{:store, key, value} | tag_headers(rest)]
 
   defp split_window(stream_id, data, end_stream, connection) do
     max_bytes_to_send = max(connection.send_window_size, 0)
     {data_to_send, bytes_to_send, rest} = split_data(data, max_bytes_to_send)
-    connection = %{connection | send_window_size: connection.send_window_size - bytes_to_send}
     end_stream_to_send = end_stream && byte_size(rest) == 0
 
     iodata =
       if end_stream_to_send || bytes_to_send > 0 do
-        serialize_frame(
-          %Bandit.HTTP2.Frame.Data{
-            stream_id: stream_id,
-            end_stream: end_stream_to_send,
-            data: data_to_send
-          },
-          connection
+        Bandit.HTTP2.Frame.serialize_data(
+          stream_id,
+          end_stream_to_send,
+          data_to_send,
+          connection.remote_settings.max_frame_size
         )
       else
         []
       end
 
-    {iodata, rest, bytes_to_send, connection}
+    {iodata, rest, bytes_to_send}
   end
 
-  defp finish_data(_stream_id, <<>>, _end_stream, on_unblock, _expires_at, _bytes_sent, conn) do
-    on_unblock.(:ok)
-    conn
+  defp finish_data(_stream_id, <<>>, _end_stream, _from, _expires_at, _bytes_sent, conn) do
+    {:ok, conn}
   end
 
-  defp finish_data(stream_id, rest, end_stream, on_unblock, expires_at, bytes_sent, connection) do
+  defp finish_data(stream_id, rest, end_stream, from, expires_at, bytes_sent, connection) do
     now = :erlang.monotonic_time(:millisecond)
 
     # Only a send which is being re-queued after making (some) progress has a deadline to extend;
@@ -957,13 +1041,25 @@ defmodule Bandit.HTTP2.Connection do
       end
 
     pending_sends =
-      :queue.in({stream_id, rest, end_stream, on_unblock, expires_at}, connection.pending_sends)
+      :queue.in({stream_id, rest, end_stream, from, expires_at}, connection.pending_sends)
 
-    %{
-      connection
-      | pending_sends: pending_sends,
-        pending_sends_expire_at: min(connection.pending_sends_expire_at, expires_at)
-    }
+    {:pending,
+     %{
+       connection
+       | pending_sends: pending_sends,
+         pending_sends_expire_at: min(connection.pending_sends_expire_at, expires_at)
+     }}
+  end
+
+  defp split_data(data, desired_length) when is_binary(data) do
+    data_length = byte_size(data)
+
+    if data_length <= desired_length do
+      {data, data_length, <<>>}
+    else
+      <<to_send::binary-size(^desired_length), rest::binary>> = data
+      {to_send, desired_length, rest}
+    end
   end
 
   defp split_data(data, desired_length) do
@@ -988,7 +1084,7 @@ defmodule Bandit.HTTP2.Connection do
     |> send_frame(socket, connection)
 
     # The stream sends this once it has consumed data, which is what gives window back to the peer
-    case Map.fetch(connection.stream_recv_windows, stream_id) do
+    case :maps.find(stream_id, connection.stream_recv_windows) do
       {:ok, window} when is_integer(window) ->
         put_stream_recv_window(connection, stream_id, window + size_increment)
 
@@ -1030,13 +1126,17 @@ defmodule Bandit.HTTP2.Connection do
         %{
           connection
           | streams: Bandit.HTTP2.StreamCollection.delete(connection.streams, pid),
-            stream_recv_windows: Map.delete(connection.stream_recv_windows, stream_id),
-            stream_queued_messages: Map.delete(connection.stream_queued_messages, stream_id),
-            stream_data_buffers: Map.delete(connection.stream_data_buffers, stream_id),
-            remote_ended_streams: Map.delete(connection.remote_ended_streams, stream_id)
+            stream_recv_windows: maybe_delete_key(connection.stream_recv_windows, stream_id),
+            stream_queued_messages:
+              maybe_delete_key(connection.stream_queued_messages, stream_id),
+            stream_data_buffers: maybe_delete_key(connection.stream_data_buffers, stream_id),
+            remote_ended_streams: maybe_delete_key(connection.remote_ended_streams, stream_id)
         }
     end
   end
+
+  defp maybe_delete_key(map, _key) when map_size(map) == 0, do: map
+  defp maybe_delete_key(map, key), do: Map.delete(map, key)
 
   #
   # Helper functions
