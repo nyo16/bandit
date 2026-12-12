@@ -49,6 +49,7 @@ defmodule Bandit.HTTP2.Stream do
             sendfile_chunk_size: nil,
             bytes_remaining: nil,
             pending_headers: nil,
+            initial_headers: nil,
             consumed_messages: 0,
             read_timeout: 15_000
 
@@ -71,7 +72,8 @@ defmodule Bandit.HTTP2.Stream do
           send_window_size: non_neg_integer(),
           sendfile_chunk_size: pos_integer(),
           bytes_remaining: non_neg_integer() | nil,
-          pending_headers: nil | Plug.Conn.headers(),
+          pending_headers: nil | list(),
+          initial_headers: nil | {Plug.Conn.headers(), boolean()},
           consumed_messages: non_neg_integer(),
           read_timeout: timeout()
         }
@@ -81,7 +83,8 @@ defmodule Bandit.HTTP2.Stream do
         stream_id,
         initial_send_window_size,
         initial_recv_window_size,
-        sendfile_chunk_size
+        sendfile_chunk_size,
+        initial_headers \\ nil
       ) do
     %__MODULE__{
       connection_pid: connection_pid,
@@ -90,7 +93,8 @@ defmodule Bandit.HTTP2.Stream do
       recv_window_size: initial_recv_window_size,
       recv_window_target:
         Bandit.HTTP2.FlowControl.stream_recv_window_target(initial_recv_window_size),
-      sendfile_chunk_size: sendfile_chunk_size
+      sendfile_chunk_size: sendfile_chunk_size,
+      initial_headers: initial_headers
     }
   end
 
@@ -216,6 +220,11 @@ defmodule Bandit.HTTP2.Stream do
     def ssl_data(%@for{} = stream), do: call(stream, :ssl_data, :infinity)
 
     def version(%@for{}), do: :"HTTP/2"
+
+    def read_headers(%@for{state: :idle, initial_headers: {headers, end_stream}} = stream) do
+      next_state = if end_stream, do: :remote_closed, else: :open
+      process_read_headers(headers, %{stream | state: next_state, initial_headers: nil})
+    end
 
     def read_headers(%@for{state: :idle} = stream) do
       case do_recv(stream, stream.read_timeout) do
@@ -892,7 +901,7 @@ defmodule Bandit.HTTP2.Stream do
     # send_data flush them with the first DATA frame in a single write (cf. HTTP/1 send_buffer).
     def send_headers(%@for{state: state} = stream, status, headers, :raw)
         when state in [:open, :remote_closed] do
-      headers = [{":status", status_to_binary(status)} | prepare_headers(headers)]
+      headers = [{:store, ":status", status_to_binary(status)} | prepare_headers(headers)]
       %{stream | pending_headers: headers}
     end
 
@@ -904,17 +913,21 @@ defmodule Bandit.HTTP2.Stream do
       # will possibly walk us to a different state per RFC9113§5.1, as determined by the tail call
       # to set_state_on_send_end_stream/2
       end_stream = body_disposition == :no_body
-      headers = [{":status", status_to_binary(status)} | prepare_headers(headers)]
+      headers = [{:store, ":status", status_to_binary(status)} | prepare_headers(headers)]
       do_send(stream, {:send_headers, headers, end_stream})
       set_state_on_send_end_stream(stream, end_stream)
     end
 
-    # RFC9113§8.2.2 - drop connection-specific headers; RFC9113§8.2.3 - split cookie headers.
+    # RFC9113§8.2.2 - drop connection-specific headers; RFC9113§8.2.3 - split cookie headers;
+    # and pre-tag response headers for HPAX on the parallel stream process so the single-threaded
+    # connection process does not have to walk and re-allocate the header list.
+    @unindexed_headers ~w[age content-length etag location set-cookie x-request-id]
+
     defp prepare_headers([]), do: []
 
     defp prepare_headers([{"cookie", cookie} | rest]) do
       crumbs =
-        for crumb <- :binary.split(cookie, "; ", [:global]), do: {"cookie", crumb}
+        for crumb <- :binary.split(cookie, "; ", [:global]), do: {:store, "cookie", crumb}
 
       crumbs ++ prepare_headers(rest)
     end
@@ -922,8 +935,11 @@ defmodule Bandit.HTTP2.Stream do
     defp prepare_headers([{header, _value} | rest]) when header in @connection_specific_headers,
       do: prepare_headers(rest)
 
-    defp prepare_headers([header | rest]),
-      do: [header | prepare_headers(rest)]
+    defp prepare_headers([{header, value} | rest]) when header in @unindexed_headers,
+      do: [{:store_name, header, value} | prepare_headers(rest)]
+
+    defp prepare_headers([{header, value} | rest]),
+      do: [{:store, header, value} | prepare_headers(rest)]
 
     # The body crosses a process boundary here: the connection process does the sending, and the
     # call in do_send_data/4 copies the whole term onto its heap. A rendered template is a deep

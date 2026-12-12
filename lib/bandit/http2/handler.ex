@@ -23,37 +23,41 @@ defmodule Bandit.HTTP2.Handler do
     # read timeout) is an opportunity to release sends that have been queued too long waiting on
     # the connection send window.
     connection = Bandit.HTTP2.Connection.expire_pending_sends(state.connection)
-    state = %{state | connection: connection}
+    buffer = if state.buffer == <<>>, do: data, else: state.buffer <> data
+    max_frame_size = connection.local_settings.max_frame_size
 
-    (state.buffer <> data)
-    |> Stream.unfold(
-      &Bandit.HTTP2.Frame.deserialize(&1, state.connection.local_settings.max_frame_size)
-    )
-    |> Enum.reduce_while({:ok, state}, fn
-      {:ok, frame}, {:ok, state} ->
-        case handle_frame(frame, socket, state.connection) do
-          {:ok, connection} -> {:cont, {:ok, %{state | connection: connection, buffer: <<>>}}}
-          {:error, error, stacktrace} -> {:halt, {:error, error, stacktrace, state}}
-        end
+    case process_frames(buffer, max_frame_size, socket, connection) do
+      {:ok, connection, rest} ->
+        {:continue, %{state | connection: connection, buffer: rest}}
 
-      {:more, rest}, {:ok, state} ->
-        {:halt, {:ok, %{state | buffer: rest}}}
-
-      {:error, error_code, message}, {:ok, state} ->
-        # We encountered an error while deserializing the frame. Let the connection figure out
-        # how to respond to it
-        error = %Bandit.HTTP2.Errors.ConnectionError{message: message, error_code: error_code}
-        {:halt, {:error, error, [], state}}
-    end)
-    |> case do
-      {:ok, state} ->
-        {:continue, state}
-
-      {:error, error, stacktrace, state} ->
-        rescue_connection_error(error, stacktrace, socket, state)
+      {:error, error, stacktrace, connection} ->
+        rescue_connection_error(error, stacktrace, socket, %{state | connection: connection})
     end
   rescue
     error -> rescue_connection_error(error, __STACKTRACE__, socket, state)
+  end
+
+  defp process_frames(<<>>, _max_frame_size, _socket, connection),
+    do: {:ok, connection, <<>>}
+
+  defp process_frames(buffer, max_frame_size, socket, connection) do
+    case Bandit.HTTP2.Frame.deserialize(buffer, max_frame_size) do
+      {{:ok, frame}, rest} ->
+        case handle_frame(frame, socket, connection) do
+          {:ok, connection} ->
+            process_frames(rest, max_frame_size, socket, connection)
+
+          {:error, error, stacktrace} ->
+            {:error, error, stacktrace, connection}
+        end
+
+      {{:more, rest}, <<>>} ->
+        {:ok, connection, rest}
+
+      {{:error, error_code, message}, _rest} ->
+        error = %Bandit.HTTP2.Errors.ConnectionError{message: message, error_code: error_code}
+        {:error, error, [], connection}
+    end
   end
 
   # Errors are rescued per frame, so that the connection state produced by the frames already
@@ -119,33 +123,21 @@ defmodule Bandit.HTTP2.Handler do
   end
 
   def handle_call({{:send_data, headers, data, end_stream}, stream_id}, from, {socket, state}) do
-    # In 'normal' cases where there is sufficient space in the send windows for this message to be
-    # sent, Connection will call `unblock` synchronously in the `Connection.send_data` call below.
-    # In cases where there is not enough space in the connection window, Connection will call
-    # `unblock` at some point in the future once space opens up in the window, the queued send
-    # expires (Connection.expire_pending_sends/1), or the client resets the stream. This
-    # keeps this code simple in that we can blindly send noreply here and let Connection handle
-    # the separate cases. This ensures that we have backpressure all the way back to the
-    # stream's handler process in the event of window overruns.
-    #
-    # Note that the above only applies to the connection-level send window; stream-level windows
-    # are managed internally by the stream and are not considered here at all. If the stream has
-    # managed to send this message, it is because there was enough room in the stream's send
-    # window to do so.
-    unblock = fn reply -> GenServer.reply(from, reply) end
+    case Bandit.HTTP2.Connection.send_data(
+           stream_id,
+           headers,
+           data,
+           end_stream,
+           from,
+           socket,
+           state.connection
+         ) do
+      {:ok, connection} ->
+        {:reply, :ok, {socket, %{state | connection: connection}}}
 
-    connection =
-      Bandit.HTTP2.Connection.send_data(
-        stream_id,
-        headers,
-        data,
-        end_stream,
-        unblock,
-        socket,
-        state.connection
-      )
-
-    {:noreply, {socket, %{state | connection: connection}}}
+      {:pending, connection} ->
+        {:noreply, {socket, %{state | connection: connection}}}
+    end
   rescue
     error -> rescue_error_handle_info(error, __STACKTRACE__, socket, state)
   end
