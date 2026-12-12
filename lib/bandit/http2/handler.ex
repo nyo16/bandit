@@ -122,20 +122,41 @@ defmodule Bandit.HTTP2.Handler do
     error -> rescue_error_handle_info(error, __STACKTRACE__, socket, state)
   end
 
+  # Coalesce small/medium multiplexed responses (up to 64KB / 32 frames per batch) into a single
+  # socket write while letting large single-stream payloads (>= 16KB) flush immediately without
+  # delaying replies or inbound WINDOW_UPDATE processing.
+  @max_outbound_batch_frames 32
+  @max_outbound_batch_bytes 65_536
+  @max_single_batch_payload 16_384
+
   def handle_call({{:send_data, headers, data, end_stream}, stream_id}, from, {socket, state}) do
-    case Bandit.HTTP2.Connection.send_data(
-           stream_id,
-           headers,
-           data,
-           end_stream,
-           from,
-           socket,
-           state.connection
-         ) do
-      {:ok, connection} ->
+    {iodata, bytes_sent, status, connection} =
+      Bandit.HTTP2.Connection.prepare_send_data(
+        stream_id,
+        headers,
+        data,
+        end_stream,
+        from,
+        nil,
+        state.connection
+      )
+
+    case status do
+      :ok when bytes_sent >= @max_single_batch_payload ->
+        if iodata != [], do: ThousandIsland.Socket.send(socket, iodata)
         {:reply, :ok, {socket, %{state | connection: connection}}}
 
-      {:pending, connection} ->
+      :ok ->
+        rev_iodata = if iodata == [], do: [], else: [iodata]
+
+        {rev_iodata, extra_replies, connection} =
+          drain_outbound_batch(connection, rev_iodata, [], bytes_sent, 1)
+
+        flush_outbound_batch(socket, rev_iodata, extra_replies)
+        {:reply, :ok, {socket, %{state | connection: connection}}}
+
+      :pending ->
+        if iodata != [], do: ThousandIsland.Socket.send(socket, iodata)
         {:noreply, {socket, %{state | connection: connection}}}
     end
   rescue
@@ -143,15 +164,18 @@ defmodule Bandit.HTTP2.Handler do
   end
 
   def handle_info({{:send_headers, headers, end_stream}, stream_id}, {socket, state}) do
-    connection =
-      Bandit.HTTP2.Connection.send_headers(
+    {iodata, connection} =
+      Bandit.HTTP2.Connection.prepare_send_headers(
         stream_id,
         headers,
         end_stream,
-        socket,
         state.connection
       )
 
+    {rev_iodata, extra_replies, connection} =
+      drain_outbound_batch(connection, [iodata], [], 0, 1)
+
+    flush_outbound_batch(socket, rev_iodata, extra_replies)
     {:noreply, {socket, %{state | connection: connection}}}
   rescue
     error -> rescue_error_handle_info(error, __STACKTRACE__, socket, state)
@@ -197,6 +221,81 @@ defmodule Bandit.HTTP2.Handler do
     {:noreply, {socket, %{state | connection: connection}}}
   rescue
     error -> rescue_error_handle_info(error, __STACKTRACE__, socket, state)
+  end
+
+  # Coalesces already-queued outbound HTTP/2 sends from sibling stream processes into a single
+  # ThousandIsland.Socket.send/2 write, dramatically cutting TCP syscalls, TLS record overhead,
+  # and socket telemetry overhead under multiplexed concurrency without adding any wait latency.
+  defp drain_outbound_batch(connection, rev_iodata, extra_replies, bytes_acc, count)
+       when count >= @max_outbound_batch_frames or bytes_acc >= @max_outbound_batch_bytes do
+    {rev_iodata, extra_replies, connection}
+  end
+
+  defp drain_outbound_batch(connection, rev_iodata, extra_replies, bytes_acc, count) do
+    receive do
+      {:"$gen_call", next_from, {{:send_data, headers, data, end_stream}, stream_id}}
+      when is_binary(data) and byte_size(data) < @max_single_batch_payload ->
+        {iodata, bytes_sent, status, connection} =
+          Bandit.HTTP2.Connection.prepare_send_data(
+            stream_id,
+            headers,
+            data,
+            end_stream,
+            next_from,
+            nil,
+            connection
+          )
+
+        rev_iodata = if iodata == [], do: rev_iodata, else: [iodata | rev_iodata]
+
+        case status do
+          :ok ->
+            drain_outbound_batch(
+              connection,
+              rev_iodata,
+              [next_from | extra_replies],
+              bytes_acc + bytes_sent,
+              count + 1
+            )
+
+          :pending ->
+            {rev_iodata, extra_replies, connection}
+        end
+
+      {{:send_headers, headers, end_stream}, stream_id} ->
+        {iodata, connection} =
+          Bandit.HTTP2.Connection.prepare_send_headers(stream_id, headers, end_stream, connection)
+
+        drain_outbound_batch(
+          connection,
+          [iodata | rev_iodata],
+          extra_replies,
+          bytes_acc,
+          count + 1
+        )
+    after
+      0 ->
+        {rev_iodata, extra_replies, connection}
+    end
+  end
+
+  defp flush_outbound_batch(_socket, [], extra_replies), do: reply_batch(extra_replies)
+
+  defp flush_outbound_batch(socket, [single], extra_replies) do
+    ThousandIsland.Socket.send(socket, single)
+    reply_batch(extra_replies)
+  end
+
+  defp flush_outbound_batch(socket, rev_iodata, extra_replies) do
+    ThousandIsland.Socket.send(socket, :lists.reverse(rev_iodata))
+    reply_batch(extra_replies)
+  end
+
+  defp reply_batch([]), do: :ok
+
+  defp reply_batch([from | rest]) do
+    GenServer.reply(from, :ok)
+    reply_batch(rest)
   end
 
   defp rescue_connection_error(error, stacktrace, socket, state) do

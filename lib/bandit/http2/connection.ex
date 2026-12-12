@@ -796,30 +796,53 @@ defmodule Bandit.HTTP2.Connection do
     end)
   end
 
+  # increment costs work only for the sends it can actually progress. All unblocked frames are
+  # coalesced into a single socket send.
   defp do_pending_sends(socket, connection) do
-    if connection.send_window_size > 0 do
-      case :queue.out(connection.pending_sends) do
-        {{:value, {stream_id, rest, end_stream, from, expires_at}}, pending_sends} ->
-          connection = %{connection | pending_sends: pending_sends}
+    {rev_iodata, replies, connection} = collect_pending_sends(connection, [], [])
 
-          {status, connection} =
-            do_send_data(stream_id, [], rest, end_stream, from, expires_at, socket, connection)
-
-          case status do
-            :ok ->
-              GenServer.reply(from, :ok)
-              do_pending_sends(socket, connection)
-
-            :pending ->
-              connection
-          end
-
-        {:empty, _} ->
-          connection
-      end
-    else
-      connection
+    case rev_iodata do
+      [] -> :ok
+      [single] -> ThousandIsland.Socket.send(socket, single)
+      many -> ThousandIsland.Socket.send(socket, :lists.reverse(many))
     end
+
+    reply_all(replies)
+    connection
+  end
+
+  defp collect_pending_sends(connection, rev_iodata, replies)
+       when connection.send_window_size > 0 do
+    case :queue.out(connection.pending_sends) do
+      {{:value, {stream_id, rest, end_stream, from, expires_at}}, pending_sends} ->
+        connection = %{connection | pending_sends: pending_sends}
+
+        {iodata, _bytes_sent, status, connection} =
+          prepare_send_data(stream_id, [], rest, end_stream, from, expires_at, connection)
+
+        rev_iodata = if iodata == [], do: rev_iodata, else: [iodata | rev_iodata]
+
+        case status do
+          :ok ->
+            collect_pending_sends(connection, rev_iodata, [from | replies])
+
+          :pending ->
+            {rev_iodata, replies, connection}
+        end
+
+      {:empty, _} ->
+        {rev_iodata, replies, connection}
+    end
+  end
+
+  defp collect_pending_sends(connection, rev_iodata, replies),
+    do: {rev_iodata, replies, connection}
+
+  defp reply_all([]), do: :ok
+
+  defp reply_all([from | rest]) do
+    GenServer.reply(from, :ok)
+    reply_all(rest)
   end
 
   # Releases a queued pending send for `stream_id` (if any), replying to its blocked caller with
@@ -899,11 +922,21 @@ defmodule Bandit.HTTP2.Connection do
           t()
         ) :: t()
   def send_headers(stream_id, headers, end_stream, socket, connection) do
+    {headers_iodata, connection} =
+      prepare_send_headers(stream_id, headers, end_stream, connection)
+
+    ThousandIsland.Socket.send(socket, headers_iodata)
+    connection
+  end
+
+  @doc false
+  @spec prepare_send_headers(Bandit.HTTP2.Stream.stream_id(), list(), boolean(), t()) ::
+          {iolist(), t()}
+  def prepare_send_headers(stream_id, headers, end_stream, connection) do
     {headers_iodata, send_hpack_state} =
       encode_headers(stream_id, headers, end_stream, connection)
 
-    ThousandIsland.Socket.send(socket, headers_iodata)
-    %{connection | send_hpack_state: send_hpack_state}
+    {headers_iodata, %{connection | send_hpack_state: send_hpack_state}}
   end
 
   # Sends `data` for a stream, optionally coalescing a leading HEADERS frame (when `headers` is
@@ -919,10 +952,27 @@ defmodule Bandit.HTTP2.Connection do
           t()
         ) :: {:ok | :pending, t()}
   def send_data(stream_id, headers, data, end_stream, from, socket, connection) do
-    do_send_data(stream_id, headers, data, end_stream, from, nil, socket, connection)
+    {iodata, _bytes_sent, status, connection} =
+      prepare_send_data(stream_id, headers, data, end_stream, from, nil, connection)
+
+    if iodata != [], do: ThousandIsland.Socket.send(socket, iodata)
+    {status, connection}
   end
 
-  defp do_send_data(stream_id, headers, data, end_stream, from, expires_at, socket, connection) do
+  # Prepares serialized HEADERS+DATA iodata and updates connection HPACK/window state without
+  # writing to the socket yet, enabling `Bandit.HTTP2.Handler` to coalesce multiple queued stream
+  # responses into a single socket write.
+  @doc false
+  @spec prepare_send_data(
+          Bandit.HTTP2.Stream.stream_id(),
+          list(),
+          iodata(),
+          boolean(),
+          GenServer.from(),
+          integer() | nil,
+          t()
+        ) :: {iolist(), non_neg_integer(), :ok | :pending, t()}
+  def prepare_send_data(stream_id, headers, data, end_stream, from, expires_at, connection) do
     {prefix_iodata, send_hpack_state} =
       if headers == [],
         do: {[], connection.send_hpack_state},
@@ -949,21 +999,18 @@ defmodule Bandit.HTTP2.Connection do
           connection
       end
 
-    cond do
-      prefix_iodata != [] and data_iodata != [] ->
-        ThousandIsland.Socket.send(socket, [prefix_iodata | data_iodata])
+    iodata =
+      cond do
+        prefix_iodata != [] and data_iodata != [] -> [prefix_iodata | data_iodata]
+        prefix_iodata != [] -> prefix_iodata
+        data_iodata != [] -> data_iodata
+        true -> []
+      end
 
-      prefix_iodata != [] ->
-        ThousandIsland.Socket.send(socket, prefix_iodata)
+    {status, connection} =
+      finish_data(stream_id, rest, end_stream, from, expires_at, bytes_sent, connection)
 
-      data_iodata != [] ->
-        ThousandIsland.Socket.send(socket, data_iodata)
-
-      true ->
-        :ok
-    end
-
-    finish_data(stream_id, rest, end_stream, from, expires_at, bytes_sent, connection)
+    {iodata, bytes_sent, status, connection}
   end
 
   # Response headers whose value is rarely the same from one response to the next. Adding every
@@ -1080,17 +1127,31 @@ defmodule Bandit.HTTP2.Connection do
           t()
         ) :: t()
   def send_recv_window_update(stream_id, size_increment, socket, connection) do
-    %Bandit.HTTP2.Frame.WindowUpdate{stream_id: stream_id, size_increment: size_increment}
-    |> send_frame(socket, connection)
+    {iodata, connection} = prepare_send_recv_window_update(stream_id, size_increment, connection)
+    ThousandIsland.Socket.send(socket, iodata)
+    connection
+  end
+
+  @doc false
+  @spec prepare_send_recv_window_update(
+          Bandit.HTTP2.Stream.stream_id(),
+          non_neg_integer(),
+          t()
+        ) :: {iolist(), t()}
+  def prepare_send_recv_window_update(stream_id, size_increment, connection) do
+    iodata = [<<4::24, 0x8::8, 0::8, 0::1, stream_id::31, 0::1, size_increment::31>>]
 
     # The stream sends this once it has consumed data, which is what gives window back to the peer
-    case :maps.find(stream_id, connection.stream_recv_windows) do
-      {:ok, window} when is_integer(window) ->
-        put_stream_recv_window(connection, stream_id, window + size_increment)
+    connection =
+      case :maps.find(stream_id, connection.stream_recv_windows) do
+        {:ok, window} when is_integer(window) ->
+          put_stream_recv_window(connection, stream_id, window + size_increment)
 
-      _ ->
-        connection
-    end
+        _ ->
+          connection
+      end
+
+    {iodata, connection}
   end
 
   @spec send_rst_stream(
