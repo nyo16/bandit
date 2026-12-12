@@ -459,6 +459,76 @@ defmodule Bandit.Headers do
     end
   end
 
+  # Single-pass extraction of the three request headers needed during conn & adapter setup:
+  # host (unique), first accept-encoding, and first expect. Avoids three separate walks over headers.
+  @doc false
+  @spec extract_request_headers(Plug.Conn.headers()) ::
+          {:none | {:one, binary()} | :dup, binary() | nil, binary() | nil}
+  def extract_request_headers(headers), do: do_extract_request_headers(headers, :none, nil, nil)
+
+  defp do_extract_request_headers([], host, ae, expect), do: {host, ae, expect}
+
+  defp do_extract_request_headers([{"host", value} | rest], :none, ae, expect),
+    do: do_extract_request_headers(rest, {:one, value}, ae, expect)
+
+  defp do_extract_request_headers([{"host", _value} | rest], _host, ae, expect),
+    do: do_extract_request_headers(rest, :dup, ae, expect)
+
+  defp do_extract_request_headers([{"accept-encoding", value} | rest], host, nil, expect),
+    do: do_extract_request_headers(rest, host, value, expect)
+
+  defp do_extract_request_headers([{"expect", value} | rest], host, ae, nil),
+    do: do_extract_request_headers(rest, host, ae, value)
+
+  defp do_extract_request_headers([_ | rest], host, ae, expect),
+    do: do_extract_request_headers(rest, host, ae, expect)
+
+  # Single-pass scan of response headers for content-length, date, and first connection header.
+  @doc false
+  @spec scan_resp_headers(Plug.Conn.headers()) :: {boolean(), boolean(), binary() | nil}
+  def scan_resp_headers(headers), do: do_scan_resp_headers(headers, false, false, nil)
+
+  defp do_scan_resp_headers([], has_cl?, has_date?, resp_conn),
+    do: {has_cl?, has_date?, resp_conn}
+
+  defp do_scan_resp_headers([{"content-length", _} | rest], _cl, has_date?, resp_conn),
+    do: do_scan_resp_headers(rest, true, has_date?, resp_conn)
+
+  defp do_scan_resp_headers([{"date", _} | rest], has_cl?, _date, resp_conn),
+    do: do_scan_resp_headers(rest, has_cl?, true, resp_conn)
+
+  defp do_scan_resp_headers([{"connection", value} | rest], has_cl?, has_date?, nil),
+    do: do_scan_resp_headers(rest, has_cl?, has_date?, value)
+
+  defp do_scan_resp_headers([_ | rest], has_cl?, has_date?, resp_conn),
+    do: do_scan_resp_headers(rest, has_cl?, has_date?, resp_conn)
+
+  @doc false
+  @spec add_content_length_scanned(
+          Plug.Conn.headers(),
+          boolean(),
+          non_neg_integer(),
+          Plug.Conn.int_status(),
+          Plug.Conn.method()
+        ) :: Plug.Conn.headers()
+  def add_content_length_scanned(headers, has_cl?, _length, status, _method)
+      when status in 100..199 or status == 204 do
+    if has_cl?, do: do_drop_content_length(headers), else: headers
+  end
+
+  def add_content_length_scanned(headers, _has_cl?, 0, status, method)
+      when status == 304 or method == "HEAD" do
+    headers
+  end
+
+  def add_content_length_scanned(headers, false, length, _status, _method) do
+    [{"content-length", Integer.to_string(length)} | headers]
+  end
+
+  def add_content_length_scanned(headers, true, length, _status, _method) do
+    [{"content-length", Integer.to_string(length)} | do_drop_content_length(headers)]
+  end
+
   defp do_drop_content_length([]), do: []
   defp do_drop_content_length([{"content-length", _} | rest]), do: do_drop_content_length(rest)
   defp do_drop_content_length([header | rest]), do: [header | do_drop_content_length(rest)]
