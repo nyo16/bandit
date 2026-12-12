@@ -39,16 +39,17 @@ defmodule Bandit.HTTP1.Handler do
     discard_sent_notifications()
 
     if !transport.close_after_response && transport.keepalive do
-      if Keyword.get(state.opts.http_1, :clear_process_dict, true), do: clear_process_dict()
+      http_1_opts = state.opts.http_1
+      if opt(http_1_opts, :clear_process_dict, true), do: clear_process_dict()
       requests_processed = Map.get(state, :requests_processed, 0) + 1
-      gc_every_n_requests = Keyword.get(state.opts.http_1, :gc_every_n_keepalive_requests, 5)
+      gc_every_n_requests = opt(http_1_opts, :gc_every_n_keepalive_requests, 5)
       if rem(requests_processed, gc_every_n_requests) == 0, do: :erlang.garbage_collect()
 
       state = Map.put(state, :requests_processed, requests_processed)
 
       # We have bytes that we've read but haven't yet processed, tail call handle_data to start
       # reading the next request
-      if Bandit.SocketHelpers.iodata_empty?(transport.buffer) do
+      if transport.buffer == <<>> or Bandit.SocketHelpers.iodata_empty?(transport.buffer) do
         {:continue, state}
       else
         handle_data(transport.buffer, transport.socket, state)
@@ -67,16 +68,27 @@ defmodule Bandit.HTTP1.Handler do
   end
 
   defp request_limit_reached?(state) do
-    requests_processed = Map.get(state, :requests_processed, 0) + 1
-    request_limit = Keyword.get(state.opts.http_1, :max_requests, 0)
-    request_limit != 0 && requests_processed >= request_limit
+    request_limit = opt(state.opts.http_1, :max_requests, 0)
+    request_limit != 0 && Map.get(state, :requests_processed, 0) + 1 >= request_limit
   end
 
+  @compile {:inline, opt: 3}
+  defp opt([], _key, default), do: default
+  defp opt(opts, key, default), do: Keyword.get(opts, key, default)
+
   defp clear_process_dict do
-    Process.get_keys()
-    |> Enum.each(
-      &if &1 not in ~w[$ancestors $initial_call $process_label]a, do: Process.delete(&1)
-    )
+    delete_non_internal_keys(Process.get_keys())
+  end
+
+  defp delete_non_internal_keys([]), do: :ok
+
+  defp delete_non_internal_keys([key | rest])
+       when key in ~w[$ancestors $initial_call $process_label]a,
+       do: delete_non_internal_keys(rest)
+
+  defp delete_non_internal_keys([key | rest]) do
+    Process.delete(key)
+    delete_non_internal_keys(rest)
   end
 
   defp do_websocket_upgrade(upgrade_opts, state) do
