@@ -10,14 +10,16 @@ defmodule Bandit.Pipeline do
   @type request_target ::
           {scheme(), nil | Plug.Conn.host(), nil | Plug.Conn.port_number() | binary(), path()}
   @type scheme :: String.t() | nil
-  @type path :: String.t() | :*
+  @type path :: String.t() | :* | nil
 
   require Logger
 
   @spec run(
           Bandit.HTTPTransport.t(),
           plug_def(),
-          ThousandIsland.Telemetry.t() | Bandit.Telemetry.t(),
+          ThousandIsland.Telemetry.t()
+          | Bandit.Telemetry.t()
+          | %{telemetry_span_context: reference()},
           conn_data(),
           map()
         ) ::
@@ -25,19 +27,21 @@ defmodule Bandit.Pipeline do
           | {:upgrade, Bandit.HTTPTransport.t(), :websocket, tuple()}
           | {:error, term()}
   def run(transport, plug, connection_span, conn_data, opts) do
-    measurements = %{monotonic_time: Bandit.Telemetry.monotonic_time()}
-
-    metadata = %{
-      connection_telemetry_span_context: connection_span.telemetry_span_context,
-      plug: plug
-    }
+    measurements = %{monotonic_time: :erlang.monotonic_time()}
+    conn_span_ctx = connection_span.telemetry_span_context
 
     try do
       {:ok, method, request_target, headers, transport} =
         Bandit.HTTPTransport.read_headers(transport)
 
       conn = build_conn!(transport, method, request_target, headers, conn_data, opts)
-      span = Bandit.Telemetry.start_span(:request, measurements, Map.put(metadata, :conn, conn))
+
+      span =
+        Bandit.Telemetry.start_span(:request, measurements, %{
+          connection_telemetry_span_context: conn_span_ctx,
+          plug: plug,
+          conn: conn
+        })
 
       try do
         conn
@@ -46,12 +50,12 @@ defmodule Bandit.Pipeline do
         |> case do
           {:no_upgrade, conn} ->
             %Plug.Conn{adapter: {_mod, adapter}} = conn = commit_response!(conn)
-            Bandit.Telemetry.stop_span(span, adapter.metrics, %{conn: conn})
+            Bandit.Telemetry.stop_request_span(span, adapter.metrics, conn)
             {:ok, adapter.transport}
 
           {:upgrade, %Plug.Conn{adapter: {_mod, adapter}} = conn, protocol, opts} ->
             conn = Plug.Conn.put_status(conn, 101)
-            Bandit.Telemetry.stop_span(span, adapter.metrics, %{conn: conn})
+            Bandit.Telemetry.stop_request_span(span, adapter.metrics, conn)
             {:upgrade, adapter.transport, protocol, opts}
         end
       catch
@@ -60,6 +64,11 @@ defmodule Bandit.Pipeline do
       end
     rescue
       exception ->
+        metadata = %{
+          connection_telemetry_span_context: conn_span_ctx,
+          plug: plug
+        }
+
         span = Bandit.Telemetry.start_span(:request, measurements, metadata)
         handle_error(:error, exception, __STACKTRACE__, transport, span, opts, plug: plug)
     end
@@ -74,10 +83,22 @@ defmodule Bandit.Pipeline do
           map()
         ) :: Plug.Conn.t()
   defp build_conn!(transport, method, request_target, headers, {secure?, peer_address}, opts) do
-    adapter = Bandit.Adapter.init(self(), transport, method, headers, opts)
-    scheme = determine_scheme(secure?)
     version = Bandit.HTTPTransport.version(transport)
-    {host, port} = determine_host_and_port!(scheme, version, request_target, headers)
+    {host_status, accept_encoding, expect} = Bandit.Headers.extract_request_headers(headers)
+
+    adapter =
+      Bandit.Adapter.init_extracted(
+        self(),
+        transport,
+        method,
+        accept_encoding,
+        expect,
+        opts,
+        version
+      )
+
+    scheme = determine_scheme(secure?)
+    {host, port} = determine_host_and_port!(scheme, version, request_target, host_status)
     {path, query} = determine_path_and_query(request_target)
     uri = %URI{scheme: scheme, host: host, port: port, path: path, query: query}
     Plug.Conn.Adapter.conn({Bandit.Adapter, adapter}, method, uri, peer_address, headers)
@@ -87,43 +108,58 @@ defmodule Bandit.Pipeline do
   defp determine_scheme(true), do: "https"
   defp determine_scheme(false), do: "http"
 
-  @spec determine_host_and_port!(binary(), atom(), request_target(), Plug.Conn.headers()) ::
+  defp default_port("http"), do: 80
+  defp default_port("https"), do: 443
+
+  @spec determine_host_and_port!(
+          binary(),
+          atom(),
+          request_target(),
+          :none | {:one, binary()} | :dup
+        ) ::
           {Plug.Conn.host(), Plug.Conn.port_number()}
-  defp determine_host_and_port!(scheme, :"HTTP/1.1", {_, target_host, target_port, _}, headers) do
-    {header_host, header_port} = required_host_header!(headers)
+  defp determine_host_and_port!(
+         scheme,
+         :"HTTP/1.1",
+         {_, target_host, target_port, _},
+         host_status
+       ) do
+    {header_host, header_port} = required_host_header!(host_status)
 
     case target_host do
       nil ->
-        {header_host, header_port || URI.default_port(scheme)}
+        {header_host, header_port || default_port(scheme)}
 
       target_host ->
         # RFC9112§3.2.2 - the request target's authority takes precedence over the Host header,
         # which makes it the value that must satisfy the host grammar
         {host, port} = parse_target_authority!(target_host, target_port)
-        {host, port || URI.default_port(scheme)}
+        {host, port || default_port(scheme)}
     end
   end
 
-  defp determine_host_and_port!(scheme, version, {_, nil, nil, _}, headers) do
-    case {Bandit.Headers.get_host_header(headers), version} do
-      {{:ok, nil}, :"HTTP/1.0"} ->
-        {"", URI.default_port(scheme)}
+  defp determine_host_and_port!(scheme, version, {_, nil, nil, _}, host_status) do
+    case {host_status, version} do
+      {:none, :"HTTP/1.0"} ->
+        {"", default_port(scheme)}
 
-      {{:ok, nil}, _} ->
+      {:none, _} ->
         request_error!("Unable to obtain host and port: No host header")
 
-      {{:ok, host_header}, _} ->
+      {{:one, host_header}, _} ->
         {host, port} = Bandit.Headers.parse_hostlike_header!(host_header)
-        {host, port || URI.default_port(scheme)}
+        {host, port || default_port(scheme)}
 
-      {{:error, reason}, _} ->
-        request_error!("Unable to obtain host and port: #{reason}")
+      {:dup, _} ->
+        request_error!(
+          "Unable to obtain host and port: multiple host headers (RFC9112§3.2, RFC9110§7.2)"
+        )
     end
   end
 
-  defp determine_host_and_port!(scheme, _version, {_, host, port, _}, _headers) do
+  defp determine_host_and_port!(scheme, _version, {_, host, port, _}, _host_status) do
     {host, port} = parse_target_authority!(host, port)
-    {host, port || URI.default_port(scheme)}
+    {host, port || default_port(scheme)}
   end
 
   # The request target's authority arrives already split into a host and a port (the unparsed
@@ -138,28 +174,37 @@ defmodule Bandit.Pipeline do
     _error in Bandit.HTTPError -> request_error!("Request target contains invalid host")
   end
 
-  defp required_host_header!(headers) do
-    case Bandit.Headers.get_host_header(headers) do
-      {:ok, nil} -> request_error!("Unable to obtain host and port: No host header")
-      {:ok, host_header} -> Bandit.Headers.parse_hostlike_header!(host_header)
-      {:error, reason} -> request_error!("Unable to obtain host and port: #{reason}")
-    end
+  defp required_host_header!(:none),
+    do: request_error!("Unable to obtain host and port: No host header")
+
+  defp required_host_header!({:one, host_header}),
+    do: Bandit.Headers.parse_hostlike_header!(host_header)
+
+  defp required_host_header!(:dup) do
+    request_error!(
+      "Unable to obtain host and port: multiple host headers (RFC9112§3.2, RFC9110§7.2)"
+    )
   end
 
   @spec determine_path_and_query(request_target()) :: {String.t(), nil | String.t()}
   defp determine_path_and_query({_, _, _, :*}), do: {"*", nil}
+  defp determine_path_and_query({_, _, _, nil}), do: {"", nil}
   defp determine_path_and_query({_, _, _, path}), do: split_path(path)
 
   @spec split_path(String.t()) :: {String.t(), nil | String.t()}
   defp split_path(path) do
-    path
-    |> to_string()
-    |> :binary.split("#")
-    |> hd()
-    |> :binary.split("?")
-    |> case do
-      [path, query] -> {path, query}
-      [path] -> {path, nil}
+    path =
+      case :binary.match(path, "#") do
+        :nomatch -> path
+        {hash_pos, 1} -> binary_part(path, 0, hash_pos)
+      end
+
+    case :binary.match(path, "?") do
+      :nomatch ->
+        {path, nil}
+
+      {q_pos, 1} ->
+        {binary_part(path, 0, q_pos), binary_part(path, q_pos + 1, byte_size(path) - q_pos - 1)}
     end
   end
 
@@ -206,29 +251,45 @@ defmodule Bandit.Pipeline do
 
   @spec commit_response!(Plug.Conn.t()) :: Plug.Conn.t() | no_return()
   defp commit_response!(conn) do
-    case conn do
-      %Plug.Conn{state: :unset} ->
-        raise(Plug.Conn.NotSentError)
+    conn =
+      case conn do
+        %Plug.Conn{state: :unset} ->
+          raise(Plug.Conn.NotSentError)
 
-      %Plug.Conn{state: :set} ->
-        Plug.Conn.send_resp(conn)
+        %Plug.Conn{state: :set} ->
+          Plug.Conn.send_resp(conn)
 
-      %Plug.Conn{state: :chunked, adapter: {mod, adapter}} ->
-        adapter =
-          case mod.chunk(adapter, "") do
-            {:ok, _, adapter} -> adapter
-            _ -> adapter
-          end
+        %Plug.Conn{state: :chunked, adapter: {mod, adapter}} ->
+          adapter =
+            case mod.chunk(adapter, "") do
+              {:ok, _, adapter} -> adapter
+              _ -> adapter
+            end
 
-        %{conn | adapter: {mod, adapter}}
+          %{conn | adapter: {mod, adapter}}
 
-      %Plug.Conn{} ->
+        %Plug.Conn{} ->
+          conn
+      end
+
+    %Plug.Conn{adapter: {mod, adapter}} = conn
+
+    case adapter.transport do
+      %Bandit.HTTP1.Socket{read_state: :read} ->
         conn
+
+      %Bandit.HTTP1.Socket{keepalive: false} ->
+        conn
+
+      old_transport ->
+        transport = Bandit.HTTPTransport.ensure_completed(old_transport)
+
+        if transport === old_transport do
+          conn
+        else
+          %{conn | adapter: {mod, %{adapter | transport: transport}}}
+        end
     end
-    |> then(fn %Plug.Conn{adapter: {mod, adapter}} = conn ->
-      transport = Bandit.HTTPTransport.ensure_completed(adapter.transport)
-      %{conn | adapter: {mod, %{adapter | transport: transport}}}
-    end)
   end
 
   @spec request_error!(term()) :: no_return()
