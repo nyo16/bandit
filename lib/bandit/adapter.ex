@@ -119,22 +119,24 @@ defmodule Bandit.Adapter do
     validate_calling_process!(adapter)
     start_time = Bandit.Telemetry.monotonic_time()
 
-    body_length = IO.iodata_length(body)
-    {headers, compression_context} = Bandit.Compression.new(adapter, status, headers, body_length)
-    {encoded_body, compression_metrics} = Bandit.Compression.close(compression_context, body)
+    body_length = if is_binary(body), do: byte_size(body), else: IO.iodata_length(body)
 
-    # An uncompressed body is the one we already measured, so do not walk it a second time
-    encoded_length =
-      if compression_context.method == :identity,
-        do: body_length,
-        else: IO.iodata_length(encoded_body)
+    {headers, encoded_body, encoded_length, compression_info} =
+      Bandit.Compression.compress(adapter, status, headers, body, body_length)
 
     headers = Bandit.Headers.add_content_length(headers, encoded_length, status, adapter.method)
 
     metrics =
-      adapter.metrics
-      |> Map.put(:resp_start_time, start_time)
-      |> Map.merge(compression_metrics)
+      case compression_info do
+        nil ->
+          Map.put(adapter.metrics, :resp_start_time, start_time)
+
+        {method, uncompressed_bytes} ->
+          adapter.metrics
+          |> Map.put(:resp_start_time, start_time)
+          |> Map.put(:resp_compression_method, method)
+          |> Map.put(:resp_uncompressed_body_bytes, uncompressed_bytes)
+      end
 
     adapter =
       %{adapter | metrics: metrics}
