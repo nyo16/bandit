@@ -768,22 +768,30 @@ defmodule Bandit.HTTP1.Socket do
           opts
         )
         when is_number(unread_content_length) do
+      bytes_to_return = min(unread_content_length, opt(opts, :length, 8_000_000))
+      read_size = opt(opts, :read_length, 1_000_000)
+      read_timeout = opt(opts, :read_timeout, 15_000)
+
       {body, buffer} =
-        do_read_content_length_data!(socket.socket, socket.buffer, unread_content_length, opts)
+        read_exactly!(socket.socket, socket.buffer, bytes_to_return, read_size, read_timeout)
 
-      remaining_unread_content_length = unread_content_length - IO.iodata_length(body)
-
-      socket = %{socket | buffer: buffer, unread_content_length: remaining_unread_content_length}
+      remaining_unread_content_length = unread_content_length - bytes_to_return
 
       if remaining_unread_content_length == 0 do
-        {:ok, body, %{socket | read_state: :read}}
+        {:ok, body, %{socket | buffer: buffer, unread_content_length: 0, read_state: :read}}
       else
-        {:more, body, socket}
+        {:more, body,
+         %{socket | buffer: buffer, unread_content_length: remaining_unread_content_length}}
       end
     end
 
     def read_data(%@for{read_state: :headers_read, body_encoding: "chunked"} = socket, opts) do
-      case do_read_chunked_data!(socket.socket, socket.buffer, <<>>, 0, socket.opts, opts) do
+      max_length = opt(opts, :length, 8_000_000)
+      read_size = opt(opts, :read_length, 1_000_000)
+      read_timeout = opt(opts, :read_timeout, 15_000)
+      chunk_cfg = {socket.socket, max_length, read_size, read_timeout, socket.opts}
+
+      case do_read_chunked_data!(chunk_cfg, socket.buffer, [], 0, 0) do
         {:ok, body, buffer} ->
           {:ok, body, %{socket | read_state: :read, buffer: buffer}}
 
@@ -802,84 +810,77 @@ defmodule Bandit.HTTP1.Socket do
     defp opt([], _key, default), do: default
     defp opt(opts, key, default), do: Keyword.get(opts, key, default)
 
-    defp do_read_content_length_data!(socket, buffer, unread_content_length, opts) do
-      bytes_to_return = min(unread_content_length, Keyword.get(opts, :length, 8_000_000))
-      read_size = Keyword.get(opts, :read_length, 1_000_000)
-      read_timeout = Keyword.get(opts, :read_timeout, 15_000)
-      read_exactly!(socket, buffer, bytes_to_return, read_size, read_timeout)
-    end
+    # Batch up to 64 chunks in a proper reversed list before coalescing into a single binary.
+    # Single-chunk bodies are zero-copy, normal multi-chunk bodies pay one linear copy at the end,
+    # and adversarial 1-byte-chunk floods (GHSA-jwh3-j29h-qfmw) stay bounded to O(bytes) memory.
+    @max_chunk_batch 64
 
-    # do_read_chunked_data! reads up to the configured length, reading multiple
-    # chunks to do so. It accumulates data in the 'body' binary, appending to it
-    # chunk by (possibly partial) chunk until either the end of the body is reached
-    # or the configured length is exceeded. Note that an exhausted read budget must
-    # be checked before attempting to read a chunk, since a zero-byte chunk read is
-    # otherwise indistinguishable from the terminal chunk.
-    #
-    # The body is a binary and not an iolist because the configured length limits the bytes
-    # in the body, not the number of chunks they arrive in. An iolist uses a list cell and a
-    # binary term for each chunk, so a body sent as one-byte chunks uses many times its own
-    # size in memory (GHSA-jwh3-j29h-qfmw). Appending to a binary uses memory in proportion to
-    # the bytes only
-    defp do_read_chunked_data!(socket, buffer, body, body_length, http_opts, opts) do
-      max_to_read = Keyword.get(opts, :length, 8_000_000) - body_length
+    defp do_read_chunked_data!(
+           {_socket, max_length, _, _, _} = chunk_cfg,
+           buffer,
+           chunks_rev,
+           batch_count,
+           body_length
+         ) do
+      max_to_read = max_length - body_length
 
       if max_to_read <= 0 do
-        {:more, body, buffer}
+        {:more, finalize_chunks(chunks_rev), buffer}
       else
-        do_read_next_chunk!(socket, buffer, body, body_length, max_to_read, http_opts, opts)
+        do_read_next_chunk!(chunk_cfg, buffer, chunks_rev, batch_count, body_length, max_to_read)
       end
     end
 
-    defp do_read_next_chunk!(socket, buffer, body, body_length, max_to_read, http_opts, opts) do
-      case do_read_chunk!(socket, buffer, max_to_read, http_opts, opts) do
+    defp do_read_next_chunk!(chunk_cfg, buffer, chunks_rev, batch_count, body_length, max_to_read) do
+      case do_read_chunk!(chunk_cfg, buffer, max_to_read) do
         {:done, rest} ->
-          {:ok, body, rest}
+          {:ok, finalize_chunks(chunks_rev), rest}
 
-        {:chunk, chunk, rest} ->
-          length = IO.iodata_length(chunk)
-          # A chunk at least as large as the body so far is joined to it with one copy of both,
-          # which costs no more than appending, and avoids growing body several times over
-          body =
-            if length >= byte_size(body),
-              do: IO.iodata_to_binary([body | chunk]),
-              else: append_iodata(body, chunk)
+        {:chunk, chunk, length, rest} ->
+          chunks_rev = [chunk | chunks_rev]
+          batch_count = batch_count + 1
+
+          {chunks_rev, batch_count} =
+            if batch_count >= @max_chunk_batch do
+              {[IO.iodata_to_binary(:lists.reverse(chunks_rev))], 1}
+            else
+              {chunks_rev, batch_count}
+            end
 
           if length < max_to_read do
-            do_read_chunked_data!(socket, rest, body, body_length + length, http_opts, opts)
+            do_read_chunked_data!(chunk_cfg, rest, chunks_rev, batch_count, body_length + length)
           else
-            {:more, body, rest}
+            {:more, finalize_chunks(chunks_rev), rest}
           end
       end
     end
 
-    # Appends each binary in an (possibly improper) iolist to body, so that the data is copied
-    # once. IO.iodata_to_binary/1 followed by an append would copy it twice
-    @dialyzer {:no_improper_lists, append_iodata: 2}
-    defp append_iodata(body, data) when is_binary(data), do: <<body::binary, data::binary>>
-    defp append_iodata(body, []), do: body
-
-    defp append_iodata(body, [head | tail]),
-      do: body |> append_iodata(head) |> append_iodata(tail)
+    defp finalize_chunks([]), do: <<>>
+    defp finalize_chunks([bin]) when is_binary(bin), do: bin
+    defp finalize_chunks([single]), do: IO.iodata_to_binary(single)
+    defp finalize_chunks(chunks_rev), do: IO.iodata_to_binary(:lists.reverse(chunks_rev))
 
     # do_read_chunk will read a single chunk, including the header length and
     # trailing \r\n marker. In the case of chunks which are longer than max_to_read,
     # it will read max_to_read bytes and then push a fake chunk header onto the
     # buffer which subsequent calls will see as a regular chunk header.
-    @dialyzer {:no_improper_lists, do_read_chunk!: 5}
-    defp do_read_chunk!(socket, buffer, max_to_read, http_opts, opts) do
+    defp do_read_chunk!(
+           {socket, _max_len, read_size, read_timeout, http_opts},
+           buffer,
+           max_to_read
+         ) do
       # This is only called at the *start* of a chunk.  As such, the only well formed data here is
       # the start of a chunk (ie: a hex number followed by \r\n followed by data).
       # do_read_chunk_size! will raise an error if it is unable to find a valid chunk start within
       # the first @max_chunk_size_byte_count bytes
 
-      case do_read_chunk_size!(socket, buffer, opts) do
+      case do_read_chunk_size!(socket, buffer, read_timeout) do
         {0, rest} ->
           # The trailer section is part of the body, so it is read on the body's read_timeout like
           # the chunks before it, rather than on the socket's own (much longer) timeout, and within
           # the max_header_length and max_header_count configured for the server (http_opts) rather
           # than their defaults
-          socket = %{socket | read_timeout: Keyword.get(opts, :read_timeout, 15_000)}
+          socket = %{socket | read_timeout: read_timeout}
 
           {trailers, _cl, _te, _conn, rest} =
             do_read_headers_raw!(socket, rest, http_opts.http_1, :crlf)
@@ -891,30 +892,35 @@ defmodule Bandit.HTTP1.Socket do
 
         {chunk_size, rest} ->
           to_read = min(chunk_size, max_to_read)
-          read_size = Keyword.get(opts, :read_length, 1_000_000)
-          read_timeout = Keyword.get(opts, :read_timeout, 15_000)
-
           {to_return, rest} = read_exactly!(socket, rest, to_read, read_size, read_timeout)
 
           case chunk_size - to_read do
             0 ->
-              {newline, rest} = read_exactly!(socket, rest, 2, read_size, read_timeout)
-
-              if IO.iodata_to_binary(newline) != "\r\n",
-                do: request_error!("Malformed chunked encoding request body")
-
-              {:chunk, to_return, rest}
+              rest = consume_chunk_crlf!(socket, rest, read_size, read_timeout)
+              {:chunk, to_return, to_read, rest}
 
             remaining when remaining > 0 ->
               # Build a binary since we'll be passing it to read_chunk_size! which expects a binary
-              {:chunk, to_return, Integer.to_string(remaining, 16) <> "\r\n" <> rest}
+              {:chunk, to_return, to_read, Integer.to_string(remaining, 16) <> "\r\n" <> rest}
           end
       end
     end
 
+    defp consume_chunk_crlf!(_socket, <<"\r\n", after_crlf::binary>>, _read_size, _read_timeout),
+      do: after_crlf
+
+    defp consume_chunk_crlf!(socket, rest, read_size, read_timeout) do
+      {newline, after_crlf} = read_exactly!(socket, rest, 2, read_size, read_timeout)
+
+      if IO.iodata_to_binary(newline) != "\r\n",
+        do: request_error!("Malformed chunked encoding request body")
+
+      after_crlf
+    end
+
     # Reads the chunk header, taking care to only read up to @max_chunk_size_byte_count bytes to do so. Protects
     # against arbitrarily long chunk headers per RFC9112§7.1
-    defp do_read_chunk_size!(socket, buffer, opts)
+    defp do_read_chunk_size!(socket, buffer, read_timeout)
          when byte_size(buffer) < @max_chunk_size_byte_count do
       case :binary.match(buffer, "\r\n") do
         {chunk_size_size, 2} ->
@@ -923,12 +929,12 @@ defmodule Bandit.HTTP1.Socket do
         :nomatch ->
           # We don't yet have a valid chunk prefix. Keep reading until we do
           # Intentionally build a binary and not an iolist so we safely call ourselves again
-          more = read_available!(socket, Keyword.get(opts, :read_timeout, 15_000))
-          do_read_chunk_size!(socket, buffer <> more, opts)
+          more = read_available!(socket, read_timeout)
+          do_read_chunk_size!(socket, buffer <> more, read_timeout)
       end
     end
 
-    defp do_read_chunk_size!(_socket, buffer, _opts) do
+    defp do_read_chunk_size!(_socket, buffer, _read_timeout) do
       case :binary.match(buffer, "\r\n", [{:scope, {0, @max_chunk_size_byte_count}}]) do
         {chunk_size_size, 2} ->
           do_parse_chunk_size(buffer, chunk_size_size)
@@ -942,35 +948,40 @@ defmodule Bandit.HTTP1.Socket do
 
     defp do_parse_chunk_size(buffer, chunk_size_size) do
       <<chunk_size_line::binary-size(^chunk_size_size), "\r\n", rest::binary>> = buffer
-      {chunk_size, chunk_ext} = split_chunk_size_line(chunk_size_line, 0)
-      chunk_size = parse_chunk_size!(chunk_size)
+      {chunk_size, chunk_ext} = parse_chunk_size_line!(chunk_size_line)
 
       # Chunk extensions are ignored per RFC9112§7.1.1, but they must still match its grammar.
       # Without this check, a bare CR or LF in an extension is discarded as part of it. A
       # proxy which ends the size line at the bare LF then disagrees with us about where the
       # chunk data starts, and so where the body ends (GHSA-w5wc-g2hc-g7m2)
-      if not valid_chunk_ext?(chunk_ext),
+      if chunk_ext != <<>> and not valid_chunk_ext?(chunk_ext),
         do: request_error!("Invalid chunk extension (RFC9112§7.1.1)")
 
       {chunk_size, rest}
     end
 
-    # Splits a chunk size line into its leading run of hex digits and everything after them
-    defp split_chunk_size_line(line, count) do
-      case line do
-        <<_::binary-size(^count), digit, _::binary>>
-        when digit in ?0..?9 or digit in ?a..?f or digit in ?A..?F ->
-          split_chunk_size_line(line, count + 1)
+    # RFC9112§7.1 defines chunk-size as 1*HEXDIG; parse directly in a single pass
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?0..?9,
+      do: parse_hex_rest(rest, digit - ?0)
 
-        <<chunk_size::binary-size(^count), chunk_ext::binary>> ->
-          {chunk_size, chunk_ext}
-      end
-    end
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?a..?f,
+      do: parse_hex_rest(rest, digit - ?a + 10)
 
-    # RFC9112§7.1 defines chunk-size as 1*HEXDIG
-    @spec parse_chunk_size!(binary()) :: non_neg_integer()
-    defp parse_chunk_size!(<<>>), do: request_error!("Unable to parse chunk size")
-    defp parse_chunk_size!(chunk_size), do: String.to_integer(chunk_size, 16)
+    defp parse_chunk_size_line!(<<digit, rest::binary>>) when digit in ?A..?F,
+      do: parse_hex_rest(rest, digit - ?A + 10)
+
+    defp parse_chunk_size_line!(_line), do: request_error!("Unable to parse chunk size")
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?0..?9,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?0)
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?a..?f,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?a + 10)
+
+    defp parse_hex_rest(<<digit, rest::binary>>, acc) when digit in ?A..?F,
+      do: parse_hex_rest(rest, acc * 16 + digit - ?A + 10)
+
+    defp parse_hex_rest(rest, acc), do: {acc, rest}
 
     # RFC9112§7.1.1:
     #
@@ -1042,37 +1053,59 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    @dialyzer {:no_improper_lists, read_exactly!: 5}
     @compile {:inline, read_exactly!: 5}
     defp read_exactly!(socket, buffer, to_read, read_size, read_timeout) when to_read >= 0 do
-      case to_read - IO.iodata_length(buffer) do
-        bytes_still_to_read when bytes_still_to_read == 0 ->
-          # buffer is exactly the right size. Return it directly to save a binary conversion
+      buf_len = if is_binary(buffer), do: byte_size(buffer), else: IO.iodata_length(buffer)
 
+      cond do
+        buf_len == to_read ->
           {buffer, <<>>}
 
-        bytes_still_to_read when bytes_still_to_read < 0 ->
-          # We somehow have too much (likely because we were handed an oversized buffer to start)
-          # We need to binary-ize it in order to split it in size
-          <<to_return::binary-size(^to_read), rest::binary>> = IO.iodata_to_binary(buffer)
-
+        buf_len > to_read ->
+          bin = if is_binary(buffer), do: buffer, else: IO.iodata_to_binary(buffer)
+          <<to_return::binary-size(^to_read), rest::binary>> = bin
           {to_return, rest}
 
-        bytes_still_to_read when bytes_still_to_read > 0 ->
-          # We need to read from the wire to hit our required length. Limit ourselves to the
-          # prescribed read_size
-          actual_read_size = min(bytes_still_to_read, read_size)
+        true ->
+          rev_acc = if buf_len == 0, do: [], else: [buffer]
+          read_exactly_loop!(socket, rev_acc, buf_len, to_read, read_size, read_timeout)
+      end
+    end
 
-          case ThousandIsland.Socket.recv(socket, actual_read_size, read_timeout) do
-            {:ok, data} when byte_size(data) > 0 ->
-              read_exactly!(socket, [buffer | data], to_read, read_size, read_timeout)
+    defp read_exactly_loop!(socket, rev_acc, acc_len, to_read, read_size, read_timeout) do
+      bytes_still_to_read = to_read - acc_len
+      actual_read_size = min(bytes_still_to_read, read_size)
 
-            {:error, :timeout} ->
-              handle_timeout_with_disconnect_check!(socket)
+      case ThousandIsland.Socket.recv(socket, actual_read_size, read_timeout) do
+        {:ok, data} when byte_size(data) > 0 ->
+          data_len = byte_size(data)
 
-            {:error, reason} ->
-              socket_error!(reason)
+          cond do
+            data_len == bytes_still_to_read ->
+              body = if rev_acc == [], do: data, else: :lists.reverse([data | rev_acc])
+              {body, <<>>}
+
+            data_len > bytes_still_to_read ->
+              <<part::binary-size(^bytes_still_to_read), rest::binary>> = data
+              body = if rev_acc == [], do: part, else: :lists.reverse([part | rev_acc])
+              {body, rest}
+
+            true ->
+              read_exactly_loop!(
+                socket,
+                [data | rev_acc],
+                acc_len + data_len,
+                to_read,
+                read_size,
+                read_timeout
+              )
           end
+
+        {:error, :timeout} ->
+          handle_timeout_with_disconnect_check!(socket)
+
+        {:error, reason} ->
+          socket_error!(reason)
       end
     end
 
@@ -1244,8 +1277,13 @@ defmodule Bandit.HTTP1.Socket do
       %{socket | write_state: write_state, send_buffer: []}
     end
 
+    def send_data(%@for{write_state: :chunking} = socket, "", true) do
+      send!(socket.socket, "0\r\n\r\n")
+      %{socket | write_state: :sent}
+    end
+
     def send_data(%@for{write_state: :chunking} = socket, data, end_request) do
-      byte_size = data |> IO.iodata_length()
+      byte_size = if is_binary(data), do: byte_size(data), else: IO.iodata_length(data)
       send!(socket.socket, [Integer.to_string(byte_size, 16), "\r\n", data, "\r\n"])
       write_state = if end_request, do: :sent, else: :chunking
       %{socket | write_state: write_state}
@@ -1266,7 +1304,7 @@ defmodule Bandit.HTTP1.Socket do
       end
     end
 
-    @spec send!(ThousandIsland.Socket.t(), iolist()) :: :ok | no_return()
+    @spec send!(ThousandIsland.Socket.t(), iodata()) :: :ok | no_return()
     defp send!(socket, payload) do
       case ThousandIsland.Socket.send(socket, payload) do
         :ok ->
