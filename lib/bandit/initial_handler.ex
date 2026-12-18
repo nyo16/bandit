@@ -8,6 +8,8 @@ defmodule Bandit.InitialHandler do
 
   require Logger
 
+  @h2_preface "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
   @type on_switch_handler ::
           {:switch, bandit_http_handler(), data :: term(), state :: term()}
           | {:switch, bandit_http_handler(), state :: term()}
@@ -29,14 +31,14 @@ defmodule Bandit.InitialHandler do
 
         {:close, state}
 
-      {_, true, Bandit.HTTP2.Handler, Bandit.HTTP2.Handler} ->
-        {:switch, Bandit.HTTP2.Handler, state}
+      {_, true, Bandit.HTTP2.Handler, {Bandit.HTTP2.Handler, data}} ->
+        switch_to_http2(data, state)
 
       {true, _, Bandit.HTTP1.Handler, {:no_match, data}} ->
         {:switch, Bandit.HTTP1.Handler, data, state}
 
-      {_, true, :no_match, Bandit.HTTP2.Handler} ->
-        {:switch, Bandit.HTTP2.Handler, state}
+      {_, true, :no_match, {Bandit.HTTP2.Handler, data}} ->
+        switch_to_http2(data, state)
 
       {true, _, :no_match, {:no_match, data}} ->
         {:switch, Bandit.HTTP1.Handler, data, state}
@@ -53,6 +55,9 @@ defmodule Bandit.InitialHandler do
     end
   end
 
+  defp switch_to_http2(<<>>, state), do: {:switch, Bandit.HTTP2.Handler, state}
+  defp switch_to_http2(data, state), do: {:switch, Bandit.HTTP2.Handler, data, state}
+
   # Returns the protocol as negotiated via ALPN, if applicable
   @spec alpn_protocol(ThousandIsland.Socket.t()) ::
           Bandit.HTTP2.Handler | Bandit.HTTP1.Handler | :no_match
@@ -65,30 +70,56 @@ defmodule Bandit.InitialHandler do
   end
 
   # Returns the protocol as suggested by received data, if possible.
-  # We do this in two phases so that we don't hang on *really* short HTTP/1
-  # requests that are less than 24 bytes
+  # Reads whatever bytes are already available in a single recv(socket, 0) call so that
+  # typical HTTP/1 and HTTP/2 connections avoid a second recv syscall and binary copy,
+  # while falling back to bounded reads if fewer than 3 bytes or a partial HTTP/2 preface
+  # arrive in the first packet.
   @spec sniff_wire(ThousandIsland.Socket.t()) ::
-          Bandit.HTTP2.Handler
+          {Bandit.HTTP2.Handler, binary()}
           | :likely_tls
           | :idle_timeout
           | {:no_match, binary()}
           | {:error, :closed | :timeout | :inet.posix()}
   defp sniff_wire(socket) do
-    case ThousandIsland.Socket.recv(socket, 3) do
-      {:ok, "PRI" = buffer} -> sniff_wire_for_http2(socket, buffer)
-      {:ok, <<22::8, 3::8, minor::8>>} when minor in [1, 3] -> :likely_tls
-      {:ok, data} -> {:no_match, data}
+    case ThousandIsland.Socket.recv(socket, 0) do
+      {:ok, data} -> classify_initial_bytes(socket, data)
       {:error, :timeout} -> :idle_timeout
       {:error, error} -> {:error, error}
     end
   end
 
-  defp sniff_wire_for_http2(socket, buffer) do
-    case ThousandIsland.Socket.recv(socket, 21) do
-      {:ok, " * HTTP/2.0\r\n\r\nSM\r\n\r\n"} -> Bandit.HTTP2.Handler
-      {:ok, data} -> {:no_match, buffer <> data}
-      {:error, :timeout} -> {:no_match, buffer}
+  defp classify_initial_bytes(_socket, <<@h2_preface, rest::binary>>),
+    do: {Bandit.HTTP2.Handler, rest}
+
+  defp classify_initial_bytes(socket, <<"PRI", _::binary>> = buffer)
+       when byte_size(buffer) < 24 and
+              binary_part(@h2_preface, 0, byte_size(buffer)) == buffer do
+    case ThousandIsland.Socket.recv(socket, 24 - byte_size(buffer)) do
+      {:ok, more} ->
+        case buffer <> more do
+          @h2_preface -> {Bandit.HTTP2.Handler, <<>>}
+          combined -> {:no_match, combined}
+        end
+
+      {:error, :timeout} ->
+        {:no_match, buffer}
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  defp classify_initial_bytes(_socket, <<22::8, 3::8, minor::8, _::binary>>)
+       when minor in [1, 3],
+       do: :likely_tls
+
+  defp classify_initial_bytes(socket, buffer) when byte_size(buffer) < 3 do
+    case ThousandIsland.Socket.recv(socket, 3 - byte_size(buffer)) do
+      {:ok, more} -> classify_initial_bytes(socket, buffer <> more)
+      {:error, :timeout} -> :idle_timeout
       {:error, error} -> {:error, error}
     end
   end
+
+  defp classify_initial_bytes(_socket, data), do: {:no_match, data}
 end

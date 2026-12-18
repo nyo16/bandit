@@ -46,6 +46,14 @@ defmodule InitialHandlerTest do
       assert {:ok, "200 OK", _headers, "HTTP/1.0 http"} = SimpleHTTP1Client.recv_reply(client)
     end
 
+    test "accepts requests whose first packet is shorter than 3 bytes", context do
+      client = SimpleHTTP1Client.tcp_client(context)
+      Transport.send(client, "G")
+      Process.sleep(10)
+      Transport.send(client, "ET /rv HTTP/1.0\r\n\r\n")
+      assert {:ok, "200 OK", _headers, "HTTP/1.0 http"} = SimpleHTTP1Client.recv_reply(client)
+    end
+
     def rv(conn), do: report_version(conn)
   end
 
@@ -70,6 +78,22 @@ defmodule InitialHandlerTest do
 
     test "sets up the HTTP/2 handler", context do
       assert "HTTP/2 http" == Req.get!(context.req, url: "/report_version").body
+    end
+
+    test "handles HTTP/2 preface split across packets", context do
+      socket = Transport.tcp_client(context)
+      Transport.send(socket, "PRI * HTTP/2.0")
+      Process.sleep(10)
+      Transport.send(socket, "\r\n\r\nSM\r\n\r\n")
+      assert {:ok, :settings, 0, 0, _} = SimpleH2Client.recv_frame(socket)
+    end
+
+    test "handles HTTP/2 preface coalesced with initial frames in one packet", context do
+      socket = Transport.tcp_client(context)
+      settings_frame = <<0::24, 4::8, 0::8, 0::32>>
+      Transport.send(socket, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" <> settings_frame)
+      assert {:ok, :settings, 0, 0, _} = SimpleH2Client.recv_frame(socket)
+      assert {:ok, :settings, 1, 0, <<>>} = SimpleH2Client.recv_frame(socket)
     end
   end
 
